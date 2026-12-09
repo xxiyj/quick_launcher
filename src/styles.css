@@ -13,8 +13,8 @@
 
 body {
   margin: 0;
-  min-width: 980px;
-  min-height: 680px;
+  min-width: 0;
+  min-height: 0;
   overflow: hidden;
 }
 
@@ -37,7 +37,11 @@ button {
   height: 100vh;
   position: relative;
   background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.76), rgba(243, 246, 250, 0.92)),
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.76),
+      rgba(243, 246, 250, 0.92)
+    ),
     #f3f6fa;
 }
 
@@ -95,11 +99,66 @@ button {
   background: #d92d20;
 }
 
+.window-controls .power-saving-toggle.active {
+  color: #188447;
+  background: rgba(39, 174, 96, 0.12);
+}
+
+.window-controls .power-saving-toggle.active svg {
+  fill: rgba(39, 174, 96, 0.24);
+}
+
+.window-controls .power-saving-toggle.active:hover {
+  background: rgba(39, 174, 96, 0.2);
+}
+
+.window-controls .power-saving-toggle:disabled {
+  cursor: progress;
+  opacity: 0.55;
+}
+
+.window-controls .power-saving-toggle:focus-visible {
+  outline: 2px solid #27ae60;
+  outline-offset: -3px;
+}
+
+.theme-dark .window-controls .power-saving-toggle.active {
+  color: #65db91;
+  background: rgba(39, 174, 96, 0.18);
+}
+
+.theme-dark .window-controls .power-saving-toggle.active:hover {
+  background: rgba(39, 174, 96, 0.28);
+}
+
 .main-layout {
   display: grid;
   grid-template-columns: 232px 1fr;
   min-height: 0;
   overflow: hidden;
+}
+
+.application-body {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.load-error {
+  position: absolute;
+  inset: 64px 0 0;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  padding: 24px;
+  gap: 16px;
+  background: inherit;
+  z-index: 100;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 
 .shell.dragging .content,
@@ -282,7 +341,9 @@ button {
   background: transparent;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.15s ease, background 0.15s ease;
+  transition:
+    opacity 0.15s ease,
+    background 0.15s ease;
 }
 
 .sidebar-category-edit {
@@ -386,7 +447,9 @@ button {
   min-height: 30px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.15s ease, background 0.15s ease;
+  transition:
+    opacity 0.15s ease,
+    background 0.15s ease;
 }
 
 .sidebar-all-row:hover .sidebar-add-category:not(:disabled),
@@ -551,7 +614,10 @@ button {
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.9);
   box-shadow: 0 8px 22px rgba(24, 33, 51, 0.055);
-  transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
+  transition:
+    transform 0.14s ease,
+    box-shadow 0.14s ease,
+    border-color 0.14s ease;
   touch-action: none;
 }
 
@@ -824,7 +890,9 @@ button {
   border: 2px dashed rgba(255, 255, 255, 0.84);
   border-radius: 8px;
   background: rgba(23, 32, 51, 0.76);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18), 0 28px 80px rgba(15, 23, 42, 0.26);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.18),
+    0 28px 80px rgba(15, 23, 42, 0.26);
   backdrop-filter: blur(8px);
   pointer-events: none;
 }
@@ -1123,6 +1191,44 @@ button {
   height: 18px;
 }
 
+.idle-power-row {
+  display: grid !important;
+  grid-template-columns: 18px max-content 88px max-content;
+  align-items: center;
+  justify-content: start;
+  gap: 8px !important;
+}
+
+.idle-power-row > input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+}
+
+.idle-power-row > input[type="number"] {
+  width: 88px;
+  height: 36px;
+  padding: 0 9px;
+}
+
+.idle-power-unit {
+  color: #8390a4;
+  white-space: nowrap;
+}
+
+@media (max-width: 480px) {
+  .idle-power-row {
+    grid-template-columns: 18px minmax(0, 1fr) max-content;
+  }
+
+  .idle-power-row > span:first-of-type {
+    grid-column: 2 / 4;
+  }
+
+  .idle-power-row > input[type="number"] {
+    grid-column: 2;
+  }
+}
+
 .breadcrumb {
   display: flex;
   align-items: center;
@@ -1163,7 +1269,9 @@ button {
 .folder-drop-target {
   border-color: rgba(39, 174, 96, 0.72) !important;
   background: #effaf3;
-  box-shadow: 0 0 0 3px rgba(39, 174, 96, 0.13), 0 12px 26px rgba(24, 33, 51, 0.09);
+  box-shadow:
+    0 0 0 3px rgba(39, 174, 96, 0.13),
+    0 12px 26px rgba(24, 33, 51, 0.09);
 }
 
 .folder-drop-hint {
@@ -1484,7 +1592,7 @@ button {
 
 @media (max-width: 900px) {
   body {
-    min-width: 760px;
+    min-width: 0;
   }
 
   .main-layout {
@@ -1836,7 +1944,9 @@ button {
 .theme-dark .folder-drop-target {
   border-color: rgba(80, 201, 137, 0.82) !important;
   background: #1b392e;
-  box-shadow: 0 0 0 3px rgba(80, 201, 137, 0.16), 0 12px 26px rgba(0, 0, 0, 0.28);
+  box-shadow:
+    0 0 0 3px rgba(80, 201, 137, 0.16),
+    0 12px 26px rgba(0, 0, 0, 0.28);
 }
 
 .theme-dark .folder-drop-hint {
@@ -1865,4 +1975,65 @@ button {
 .theme-dark option {
   color: #d7dde6;
   background: #1f2937;
+}
+
+@media (max-width: 760px) {
+  .main-layout {
+    grid-template-columns: 168px minmax(0, 1fr);
+  }
+  .sidebar {
+    padding: 12px 8px;
+  }
+  .content {
+    padding: 8px 12px;
+  }
+  .topbar {
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .actions {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .modal-backdrop {
+    padding: 12px;
+  }
+  .modal {
+    max-height: calc(100vh - 24px);
+  }
+  .form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .form-grid .wide {
+    grid-column: auto;
+  }
+  .window-titlebar .brand-copy span {
+    display: none;
+  }
+}
+@media (max-height: 600px) {
+  .shell {
+    grid-template-rows: 48px minmax(0, 1fr);
+  }
+  .window-titlebar {
+    height: 48px;
+  }
+  .titlebar-brand {
+    height: 44px;
+  }
+  .topbar {
+    margin-bottom: 8px;
+    gap: 8px;
+  }
+  .content-brand {
+    min-height: 40px;
+    padding: 0;
+  }
+  .modal header,
+  .modal footer {
+    padding: 10px 14px;
+  }
+  .sidebar {
+    padding-top: 8px;
+  }
 }

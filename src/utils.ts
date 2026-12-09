@@ -17,10 +17,23 @@ export function isValidScheduleTime(value: string) {
   return Number(match[1]) < 24 && Number(match[2]) < 60;
 }
 
-export function normalizeLaunchSchedule(schedule?: LaunchSchedule): LaunchSchedule {
-  const intervalMinutes = Math.min(10_080, Math.max(1, Math.floor(Number(schedule?.intervalMinutes) || 30)));
-  const weekdays = [...new Set((schedule?.weekdays ?? WEEKDAYS.map((day) => day.value)).filter((day) => Number.isInteger(day) && day >= 1 && day <= 7))].sort((a, b) => a - b);
-  const dailyTimes = [...new Set((schedule?.dailyTimes ?? []).filter(isValidScheduleTime))].sort();
+export function normalizeLaunchSchedule(
+  schedule?: LaunchSchedule,
+): LaunchSchedule {
+  const intervalMinutes = Math.min(
+    10_080,
+    Math.max(1, Math.floor(Number(schedule?.intervalMinutes) || 30)),
+  );
+  const weekdays = [
+    ...new Set(
+      (schedule?.weekdays ?? WEEKDAYS.map((day) => day.value)).filter(
+        (day) => Number.isInteger(day) && day >= 1 && day <= 7,
+      ),
+    ),
+  ].sort((a, b) => a - b);
+  const dailyTimes = [
+    ...new Set((schedule?.dailyTimes ?? []).filter(isValidScheduleTime)),
+  ].sort();
   return {
     enabled: schedule?.enabled ?? false,
     mode: schedule?.mode === "daily" ? "daily" : "interval",
@@ -30,20 +43,10 @@ export function normalizeLaunchSchedule(schedule?: LaunchSchedule): LaunchSchedu
   };
 }
 
-export function localScheduleDay(now: Date) {
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-}
-
-export function localScheduleTime(now: Date) {
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-}
-
-export function localScheduleWeekday(now: Date) {
-  return now.getDay() || 7;
-}
-
-export function isLauncher(item: LauncherItem): item is LauncherItem & { kind: "launcher"; targetType: TargetType; args: string } {
+export function isLauncher(item: LauncherItem): item is LauncherItem & {
+  kind: "launcher";
+  targetType: TargetType;
+  args: string;
+} {
   return item.kind === "launcher" && Boolean(item.targetType);
 }

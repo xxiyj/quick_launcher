@@ -5,7 +5,15 @@ export type Theme = "light" | "dark";
 export type Language = "en" | "zh";
 export type ItemKind = "launcher" | "memo" | "workspaceFolder";
 
+export interface PowerSavingStatus {
+  enabled: boolean;
+  planOnly: boolean;
+  warning: string | null;
+  unavailable: string | null;
+}
+
 export interface WindowSize {
+  logical?: boolean;
   width: number;
   height: number;
 }
@@ -49,6 +57,9 @@ export interface LauncherSettings {
   hotkey: string;
   closeToTray: boolean;
   autoStart: boolean;
+  startMinimizedToTray: boolean;
+  idlePowerSavingEnabled: boolean;
+  idlePowerSavingMinutes: number;
   autoHideAfterLaunch: boolean;
   autoHideOnBlur: boolean;
   autoSortByLaunchCount: boolean;

@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  type Dispatch,
+  type MutableRefObject,
+  type SetStateAction,
+} from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { hideMainWindow } from "../tauri";
 import type { LauncherData } from "../types";
@@ -9,7 +16,9 @@ const WINDOW_MOVE_BLUR_SUPPRESSION_MS = 500;
 interface UseWindowBehaviorOptions {
   autoHideOnBlur: boolean;
   modalOpen: boolean;
-  lastSavedWindowSize: MutableRefObject<{ width: number; height: number } | undefined>;
+  lastSavedWindowSize: MutableRefObject<
+    { width: number; height: number } | undefined
+  >;
   setData: Dispatch<SetStateAction<LauncherData>>;
   setStatus: (status: string) => void;
 }
@@ -59,15 +68,31 @@ export function useWindowBehavior({
     if (!("__TAURI_INTERNALS__" in window)) return;
     const appWindow = getCurrentWindow();
     let cleanup: (() => void) | undefined;
+    let disposed = false;
 
     appWindow
       .onResized(async (event) => {
-        if (await appWindow.isMaximized() || await appWindow.isMinimized()) return;
+        if (
+          (await appWindow.isMaximized()) ||
+          (await appWindow.isMinimized()) ||
+          disposed
+        )
+          return;
+        const scale = await appWindow.scaleFactor();
+        if (disposed) return;
         window.clearTimeout(resizeSaveTimer.current);
         resizeSaveTimer.current = window.setTimeout(() => {
-          const windowSize = { width: event.payload.width, height: event.payload.height };
+          const windowSize = {
+            width: Math.round(event.payload.width / scale),
+            height: Math.round(event.payload.height / scale),
+            logical: true,
+          };
           const saved = lastSavedWindowSize.current;
-          if (saved?.width === windowSize.width && saved.height === windowSize.height) return;
+          if (
+            saved?.width === windowSize.width &&
+            saved.height === windowSize.height
+          )
+            return;
           lastSavedWindowSize.current = windowSize;
           setData((current) => ({
             ...current,
@@ -76,11 +101,13 @@ export function useWindowBehavior({
         }, 500);
       })
       .then((unlisten) => {
-        cleanup = unlisten;
+        if (disposed) unlisten();
+        else cleanup = unlisten;
       })
       .catch((error) => setStatus(`窗口尺寸监听失败：${String(error)}`));
 
     return () => {
+      disposed = true;
       window.clearTimeout(resizeSaveTimer.current);
       cleanup?.();
     };
@@ -91,20 +118,26 @@ export function useWindowBehavior({
     if (!("__TAURI_INTERNALS__" in window)) return;
     const appWindow = getCurrentWindow();
     let cleanup: (() => void) | undefined;
+    let disposed = false;
 
     appWindow
       .onMoved(() => {
         // A native titlebar drag can briefly report a blur before the move completes.
-        ignoreAutoHideUntil.current = Date.now() + WINDOW_MOVE_BLUR_SUPPRESSION_MS;
+        ignoreAutoHideUntil.current =
+          Date.now() + WINDOW_MOVE_BLUR_SUPPRESSION_MS;
         window.clearTimeout(pendingBlurHide.current);
         pendingBlurHide.current = undefined;
       })
       .then((unlisten) => {
-        cleanup = unlisten;
+        if (disposed) unlisten();
+        else cleanup = unlisten;
       })
       .catch((error) => setStatus(`窗口移动监听失败：${String(error)}`));
 
-    return () => cleanup?.();
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
   }, [setStatus]);
 
   // Window focus/blur handler
@@ -134,11 +167,12 @@ export function useWindowBehavior({
             .isFocused()
             .then((focused) => {
               if (
-                focused
-                || !autoHideOnBlurRef.current
-                || modalOpenRef.current
-                || Date.now() < ignoreAutoHideUntil.current
-              ) return;
+                focused ||
+                !autoHideOnBlurRef.current ||
+                modalOpenRef.current ||
+                Date.now() < ignoreAutoHideUntil.current
+              )
+                return;
               return hideMainWindow("blur");
             })
             .catch((error) => setStatus(`窗口焦点检查失败：${String(error)}`));
@@ -149,7 +183,8 @@ export function useWindowBehavior({
           unlisten();
           return;
         }
-        cleanup = unlisten;
+        if (disposed) unlisten();
+        else cleanup = unlisten;
       })
       .catch((error) => setStatus(`窗口焦点监听失败：${String(error)}`));
 

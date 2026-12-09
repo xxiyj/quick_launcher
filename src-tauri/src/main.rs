@@ -1,6 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use serde::{Deserialize, Serialize};
+mod idle_power;
+mod jobs;
+mod power;
+#[cfg(test)]
+mod regression_tests;
+mod resources;
+mod scheduler;
+mod storage;
+mod updater;
+mod workspace;
+mod workspace_journal;
+use workspace::*;
+
+mod model;
+use model::*;
+mod startup;
+use startup::{set_launcher_item_startup, set_startup_enabled};
 #[cfg(windows)]
 use std::{
     ffi::{OsStr, OsString},
@@ -10,7 +26,7 @@ use std::{
 };
 use std::{
     fs,
-    io::{copy, Error as IoError, ErrorKind},
+    io::{Error as IoError, ErrorKind},
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
@@ -19,7 +35,7 @@ use std::{
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, PhysicalSize, WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 #[cfg(windows)]
@@ -34,236 +50,23 @@ use windows::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
             COINIT_APARTMENTTHREADED, STGM_READ,
         },
-        System::Registry::{
-            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
-            KEY_SET_VALUE, REG_SZ,
-        },
         UI::{
             Shell::{
-                IShellLinkW, SHFileOperationW, SHGetFileInfoW, ShellExecuteW, ShellLink,
-                FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, SHFILEINFOW,
-                SHFILEOPSTRUCTW, SHGFI_ICON, SHGFI_LARGEICON, SLGP_UNCPRIORITY,
+                IShellLinkW, SHGetFileInfoW, ShellExecuteW, ShellLink, FOF_NOCONFIRMATION,
+                FOF_SILENT, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SLGP_UNCPRIORITY,
             },
             WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL},
         },
     },
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Category {
-    id: String,
-    name: String,
-    color: String,
-    order: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LauncherItem {
-    id: String,
-    #[serde(default = "default_item_kind")]
-    kind: ItemKind,
-    name: String,
-    path: String,
-    #[serde(default)]
-    args: String,
-    #[serde(default)]
-    target_type: Option<TargetType>,
-    category_id: String,
-    #[serde(default)]
-    parent_id: Option<String>,
-    icon_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    shortcut_path: Option<String>,
-    #[serde(default)]
-    auto_start: bool,
-    #[serde(default)]
-    schedule: Option<LaunchSchedule>,
-    search_key: String,
-    order: u32,
-    #[serde(default)]
-    launch_count: u32,
-    created_at: String,
-    updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-enum ItemKind {
-    Launcher,
-    Memo,
-    WorkspaceFolder,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct LaunchSchedule {
-    #[serde(default = "default_schedule_enabled")]
-    enabled: bool,
-    #[serde(default = "default_schedule_mode")]
-    mode: ScheduleMode,
-    #[serde(default = "default_schedule_interval_minutes")]
-    interval_minutes: u32,
-    #[serde(default = "default_schedule_weekdays")]
-    weekdays: Vec<u8>,
-    #[serde(default)]
-    daily_times: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum ScheduleMode {
-    Interval,
-    Daily,
-}
-
-fn default_item_kind() -> ItemKind {
-    ItemKind::Launcher
-}
-
-fn default_schedule_mode() -> ScheduleMode {
-    ScheduleMode::Interval
-}
-
-fn default_schedule_enabled() -> bool {
-    false
-}
-
-fn default_schedule_interval_minutes() -> u32 {
-    30
-}
-
-fn default_schedule_weekdays() -> Vec<u8> {
-    (1..=7).collect()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LauncherSettings {
-    #[serde(default = "default_hotkey")]
-    hotkey: String,
-    close_to_tray: bool,
-    #[serde(default)]
-    auto_start: bool,
-    #[serde(default = "default_true")]
-    auto_hide_after_launch: bool,
-    #[serde(default)]
-    auto_hide_on_blur: bool,
-    #[serde(default = "default_true")]
-    auto_sort_by_launch_count: bool,
-    #[serde(default = "default_true")]
-    show_card_meta: bool,
-    #[serde(default = "default_launch_mode")]
-    launch_mode: LaunchMode,
-    #[serde(default = "default_theme")]
-    theme: Theme,
-    #[serde(default)]
-    default_memo_category_id: String,
-    #[serde(default)]
-    window_size: Option<SavedWindowSize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum LaunchMode {
-    Single,
-    Double,
-}
-
-fn default_launch_mode() -> LaunchMode {
-    LaunchMode::Single
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Theme {
-    Light,
-    Dark,
-}
-
-fn default_theme() -> Theme {
-    Theme::Light
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SavedWindowSize {
-    width: u32,
-    height: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LauncherData {
-    version: u32,
-    categories: Vec<Category>,
-    items: Vec<LauncherItem>,
-    settings: LauncherSettings,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum TargetType {
-    Program,
-    Shortcut,
-    Folder,
-    Url,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DataEnvelope {
-    data: LauncherData,
-    data_path: String,
-    writable: bool,
-    message: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ResolvedTarget {
-    path: String,
-    args: String,
-    target_type: TargetType,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkspacePathResult {
-    path: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct GiteeRelease {
-    tag_name: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    assets: Vec<GiteeReleaseAsset>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GiteeReleaseAsset {
-    name: String,
-    browser_download_url: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateInfo {
-    version: String,
-    notes: String,
-}
-
 struct AppState {
     data_path: PathBuf,
+    data: Option<LauncherData>,
+    current_hotkey: String,
+    exit_nonce: u64,
+    exit_authorized: bool,
+    startup_warnings: Vec<String>,
     last_shortcut_at: Option<Instant>,
     suppress_blur_hide_until: Option<Instant>,
     /// Cached from settings so close-to-tray check never needs a disk read.
@@ -279,13 +82,13 @@ const DEFAULT_HOTKEY: &str = "Alt+R";
 const INTERNAL_SHORTCUTS_DIR: &str = ".quick-launcher-shortcuts";
 const GITEE_LATEST_RELEASE_URL: &str =
     "https://gitee.com/api/v5/repos/capitalist/quick_launcher/releases/latest";
-const GITEE_RELEASE_DOWNLOAD_PREFIX: &str =
-    "https://gitee.com/capitalist/quick_launcher/releases/download/";
 
 fn main() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window_from_external_trigger(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !launch_requested_item(app, &args) {
+                show_main_window_from_external_trigger(app);
+            }
         }))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -316,25 +119,88 @@ fn main() {
                 .build(),
         )
         .setup(|app| {
-            let data_path = data_path();
+            let data_path = resources::select_data_path(app.handle())?;
+            app.manage(Mutex::new(power::PowerSavingController::with_journal(
+                data_path.with_file_name("launcher-power-recovery.json"),
+            )));
             // Read settings once at startup to prime the cached flags in AppState
             // so close-to-tray and blur-hide checks never need to touch the disk.
             let initial_data = read_data(&data_path);
-            let (close_to_tray, auto_hide_on_blur) = initial_data
-                .as_ref()
-                .map(|d| (d.settings.close_to_tray, d.settings.auto_hide_on_blur))
-                .unwrap_or((true, false));
+            let (close_to_tray, auto_hide_on_blur, auto_start, start_minimized_to_tray) =
+                initial_data
+                    .as_ref()
+                    .map(|d| {
+                        (
+                            d.settings.close_to_tray,
+                            d.settings.auto_hide_on_blur,
+                            d.settings.auto_start,
+                            d.settings.start_minimized_to_tray,
+                        )
+                    })
+                    .unwrap_or((true, false, false, true));
             app.manage(Mutex::new(AppState {
                 data_path,
+                data: initial_data.as_ref().ok().cloned(),
+                current_hotkey: String::new(),
+                exit_nonce: 0,
+                exit_authorized: false,
+                startup_warnings: Vec::new(),
                 last_shortcut_at: None,
                 suppress_blur_hide_until: None,
                 close_to_tray,
                 auto_hide_on_blur,
             }));
+            if let Err(error) = idle_power::start(app.handle().clone()) {
+                app.state::<Mutex<AppState>>()
+                    .lock()
+                    .map_err(|_| "数据状态不可用")?
+                    .startup_warnings
+                    .push(error);
+            }
+            app.asset_protocol_scope()
+                .allow_directory(icons_dir(&state_path(app.handle())), true)?;
+            if let Ok(data) = initial_data.as_ref() {
+                allow_configured_icons(app.handle(), data, &state_path(app.handle()))?;
+            }
             setup_tray(app.handle())?;
+            if let Err(error) = scheduler::start(app.handle().clone()) {
+                app.state::<Mutex<AppState>>()
+                    .lock()
+                    .map_err(|_| "数据状态不可用")?
+                    .startup_warnings
+                    .push(error);
+            }
+
+            // Refresh the startup command so existing installations pick up
+            // the current minimized-to-tray preference after an update.
+            if auto_start {
+                let _ = set_startup_enabled(true, start_minimized_to_tray);
+            }
+
+            let run_item_requested =
+                launch_requested_item(app.handle(), &std::env::args().collect::<Vec<_>>());
+            let launched_minimized = run_item_requested
+                || start_minimized_to_tray
+                    && std::env::args().any(|arg| arg == "--start-minimized");
 
             match initial_data {
                 Ok(data) => {
+                    for item in data
+                        .items
+                        .iter()
+                        .filter(|item| item.auto_start && item.kind == ItemKind::Launcher)
+                    {
+                        if let Err(error) = set_launcher_item_startup(
+                            &item.id,
+                            true,
+                            &item.path,
+                            &item.args,
+                            item.target_type.as_ref().unwrap_or(&TargetType::Program),
+                            item.shortcut_path.as_deref(),
+                        ) {
+                            eprintln!("Startup registration failed: {error}");
+                        }
+                    }
                     apply_saved_window_size(app.handle(), &data);
                     let _ = register_hotkey(app.handle(), &data.settings.hotkey);
                 }
@@ -342,13 +208,29 @@ fn main() {
                     let _ = register_hotkey(app.handle(), DEFAULT_HOTKEY);
                 }
             }
+            if let Some(window) = app.get_webview_window("main") {
+                if launched_minimized {
+                    let _ = window.hide();
+                } else {
+                    let _ = window.show();
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
+            if matches!(
+                event,
+                WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+            ) {
+                fit_current_window(window.app_handle());
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if should_close_to_tray(window.app_handle()) {
                     api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    api.prevent_close();
+                    request_exit(window.app_handle());
                 }
             }
         })
@@ -363,26 +245,47 @@ fn main() {
             launch_target,
             open_program_in_explorer,
             open_program_in_terminal,
-            check_for_update,
-            install_update,
-            update_hotkey,
-            update_startup,
-            update_launcher_item_startup,
+            updater::check_for_update,
+            updater::install_update,
             show_main_window,
             hide_main_window,
             reveal_data_dir,
-            save_window_size,
-            create_workspace_folder,
-            rename_workspace_folder,
-            read_memo,
-            save_memo,
-            move_workspace_file,
-            create_workspace_shortcut,
-            backup_shortcut,
-            recycle_workspace_path
+            finish_exit,
+            workspace::create_workspace_folder,
+            workspace::rename_workspace_folder,
+            workspace::read_memo,
+            workspace::save_memo,
+            workspace::move_workspace_file,
+            workspace::create_workspace_shortcut,
+            workspace::backup_shortcut,
+            workspace::recycle_workspace_path,
+            power::get_power_saving,
+            power::set_power_saving
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Quick Launcher");
+        .build(tauri::generate_context!())
+        .expect("error while building Quick Launcher")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = &event {
+                let allowed = app
+                    .state::<Mutex<AppState>>()
+                    .lock()
+                    .map(|s| s.exit_authorized)
+                    .unwrap_or(false);
+                if !allowed {
+                    api.prevent_exit();
+                    request_exit(app);
+                }
+            }
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Ok(mut controller) =
+                    app.state::<Mutex<power::PowerSavingController>>().lock()
+                {
+                    if let Err(error) = controller.set_enabled(false) {
+                        eprintln!("Failed to restore power settings: {error}");
+                    }
+                }
+            }
+        });
 }
 
 fn default_data() -> LauncherData {
@@ -399,16 +302,122 @@ fn default_data() -> LauncherData {
             hotkey: default_hotkey(),
             close_to_tray: true,
             auto_start: false,
+            start_minimized_to_tray: true,
+            idle_power_saving_enabled: false,
+            idle_power_saving_minutes: default_idle_power_saving_minutes(),
             auto_hide_after_launch: true,
             auto_hide_on_blur: false,
             auto_sort_by_launch_count: true,
             show_card_meta: true,
             launch_mode: LaunchMode::Single,
             theme: Theme::Light,
+            language: default_language(),
             default_memo_category_id: "default".into(),
             window_size: None,
         },
     }
+}
+
+fn request_exit(app: &AppHandle) {
+    let nonce = {
+        let state_handle = app.state::<Mutex<AppState>>();
+        let Ok(mut state) = state_handle.lock() else {
+            return;
+        };
+        state.exit_nonce = state.exit_nonce.wrapping_add(1);
+        state.exit_nonce
+    };
+    if let Err(error) = app.emit("prepare-exit", serde_json::json!({ "nonce": nonce })) {
+        eprintln!("Unable to request save before exit: {error}");
+        show_main_window_unchecked(app);
+    }
+}
+
+#[tauri::command]
+async fn finish_exit(app: AppHandle, nonce: u64) -> Result<(), String> {
+    jobs::run(move || {
+        app.state::<Mutex<power::PowerSavingController>>()
+            .lock()
+            .map_err(|_| "节能状态不可用")?
+            .set_enabled(false)?;
+        {
+            let state_handle = app.state::<Mutex<AppState>>();
+            let mut state = state_handle.lock().map_err(|_| "退出状态不可用")?;
+            if nonce != state.exit_nonce {
+                return Ok(());
+            }
+            state.exit_authorized = true;
+        }
+        app.exit(0);
+        Ok(())
+    })
+    .await
+}
+
+fn launch_requested_item(app: &AppHandle, args: &[String]) -> bool {
+    let Some(index) = args.iter().position(|arg| arg == "--run-item") else {
+        return false;
+    };
+    if let Some(id) = args.get(index + 1).cloned() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let handle = app.clone();
+            if let Err(error) = jobs::run(move || launch_item_by_id(&handle, &id)).await {
+                let _ = app.emit("scheduler-error", error);
+                show_main_window_unchecked(&app);
+            }
+        });
+    }
+    true
+}
+
+fn launch_item_by_id(app: &AppHandle, id: &str) -> Result<(), String> {
+    let _operation = workspace_journal::OPERATION_LOCK
+        .lock()
+        .map_err(|_| "工作区状态不可用")?;
+    let item = app
+        .state::<Mutex<AppState>>()
+        .lock()
+        .map_err(|_| "数据状态不可用")?
+        .data
+        .as_ref()
+        .and_then(|data| {
+            data.items
+                .iter()
+                .find(|item| item.id == id && item.kind == ItemKind::Launcher)
+        })
+        .cloned()
+        .ok_or("启动项不存在")?;
+    if app
+        .state::<Mutex<AppState>>()
+        .lock()
+        .map_err(|_| "退出状态不可用")?
+        .exit_authorized
+    {
+        return Err("应用正在退出".into());
+    }
+    launch_target_native(
+        item.path,
+        item.args,
+        item.target_type.unwrap_or(TargetType::Program),
+        item.shortcut_path,
+    )?;
+    let updated = {
+        let state_handle = app.state::<Mutex<AppState>>();
+        let mut state = state_handle.lock().map_err(|_| "数据状态不可用")?;
+        let mut data = state.data.clone().ok_or("数据不可用")?;
+        let Some(item) = data.items.iter_mut().find(|item| item.id == id) else {
+            return Ok(());
+        };
+        item.launch_count = item.launch_count.saturating_add(1);
+        item.updated_at = jiff::Timestamp::now().to_string();
+        let updated = item.clone();
+        write_data(&state.data_path, &data)?;
+        state.data = Some(data);
+        updated
+    };
+    app.emit("item-launched", &updated)
+        .map_err(|e| e.to_string())
 }
 
 fn default_hotkey() -> String {
@@ -472,12 +481,70 @@ fn normalize_icon_paths(data: &mut LauncherData, data_path: &Path) {
     }
 }
 
+/// Older installations can reference icons outside the current cache directory.
+/// Grant only the configured image files, never their parent directories.
+fn configured_icon_files(
+    data: &LauncherData,
+    data_path: &Path,
+) -> std::collections::HashSet<PathBuf> {
+    let Some(root) = data_path.parent() else {
+        return Default::default();
+    };
+    data.items
+        .iter()
+        .filter_map(|item| {
+            let path = PathBuf::from(sanitize_path(item.icon_path.as_deref()?));
+            let path = if path.is_absolute() {
+                path
+            } else {
+                root.join(path)
+            };
+            let path = fs::canonicalize(path).ok()?;
+            (path.is_file() && is_image_icon_file(&path)).then_some(path)
+        })
+        .collect()
+}
+
+fn allow_configured_icons<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    data: &LauncherData,
+    data_path: &Path,
+) -> Result<(), String> {
+    let scope = app.asset_protocol_scope();
+    for path in configured_icon_files(data, data_path) {
+        scope
+            .allow_file(path)
+            .map_err(|error| format!("无法授权图标读取：{error}"))?;
+    }
+    Ok(())
+}
+
 fn read_data(path: &Path) -> Result<LauncherData, String> {
     if !path.exists() {
         return Ok(default_data());
     }
     let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let mut data: LauncherData = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    if serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| value.get("version").and_then(|v| v.as_u64()))
+        .is_some_and(|version| version > 2)
+    {
+        return Err("数据由较新版本创建，请使用相同或更高版本的程序".into());
+    }
+    let mut data: LauncherData = match serde_json::from_str(&text) {
+        Ok(data) => data,
+        Err(error) => {
+            let backup = fs::read_to_string(storage::backup_path(path))
+                .map_err(|_| format!("数据读取失败，原文件已保留：{error}"))?;
+            serde_json::from_str(&backup)
+                .map_err(|_| format!("数据和备份均无法读取，原文件已保留：{error}"))?
+        }
+    };
+    if data.version > 2 {
+        return Err("数据由较新版本创建，请使用相同或更高版本的程序".into());
+    }
+    resources::expand_paths(&mut data, path)?;
+    workspace_journal::recover(&mut data, path)?;
     normalize_data(&mut data);
     normalize_icon_paths(&mut data, path);
     Ok(data)
@@ -555,459 +622,64 @@ fn is_valid_schedule_time(value: &str) -> bool {
 }
 
 fn write_data(path: &Path, data: &LauncherData) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let mut stored = data.clone();
+    resources::relativize_paths(&mut stored, path);
+    let text = serde_json::to_vec_pretty(&stored).map_err(|error| error.to_string())?;
+    let existing = fs::read(path).ok();
+    let valid_existing = existing
+        .as_ref()
+        .is_some_and(|bytes| serde_json::from_slice::<LauncherData>(bytes).is_ok());
+    if let Some(bytes) = existing.filter(|_| !valid_existing) {
+        let mut preserved = path.as_os_str().to_os_string();
+        preserved.push(format!(
+            ".corrupt-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        storage::atomic_write(Path::new(&preserved), &bytes, false)?;
     }
-    let text = serde_json::to_string_pretty(data).map_err(|error| error.to_string())?;
-    fs::write(path, text).map_err(|error| error.to_string())
-}
-
-fn workspace_root(app: &AppHandle) -> PathBuf {
-    state_path(app)
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("launcher-workspace")
-}
-
-fn canonical_workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
-    let root = workspace_root(app);
-    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
-    fs::canonicalize(root).map_err(|error| error.to_string())
-}
-
-fn paths_equal(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
-}
-
-fn workspace_entry_path(app: &AppHandle, path: &str) -> Result<PathBuf, String> {
-    let root = canonical_workspace_root(app)?;
-    let entry = fs::canonicalize(sanitize_path(path)).map_err(|error| error.to_string())?;
-    if paths_equal(&entry, &root) || !entry.starts_with(&root) {
-        return Err("只能操作应用工作区中的文件".into());
-    }
-    Ok(entry)
-}
-
-fn workspace_parent_path(app: &AppHandle, parent_path: Option<String>) -> Result<PathBuf, String> {
-    let root = canonical_workspace_root(app)?;
-    let parent = match parent_path {
-        Some(path) if !path.trim().is_empty() => workspace_entry_path(app, &path)?,
-        _ => root,
-    };
-    if !parent.is_dir() {
-        return Err("目标文件夹不存在".into());
-    }
-    Ok(parent)
-}
-
-fn clean_workspace_name(value: &str) -> Result<String, String> {
-    let cleaned = value
-        .trim()
-        .chars()
-        .map(|character| {
-            if character.is_control() || "<>:\"/\\|?*".contains(character) {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>();
-    let cleaned = cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end_matches(['.', ' '])
-        .to_string();
-
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        return Err("名称不能为空".into());
-    }
-
-    let stem = cleaned
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|suffix| {
-                matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-            })
-    {
-        return Err("名称不能使用 Windows 保留设备名".into());
-    }
-
-    Ok(cleaned)
-}
-
-fn unique_workspace_path(
-    parent: &Path,
-    requested_name: &str,
-    extension: Option<&str>,
-    current_path: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let mut stem = clean_workspace_name(requested_name)?;
-    if let Some(extension) = extension {
-        let suffix = format!(".{extension}");
-        if stem
-            .to_ascii_lowercase()
-            .ends_with(&suffix.to_ascii_lowercase())
-        {
-            stem.truncate(stem.len() - suffix.len());
-            stem = clean_workspace_name(&stem)?;
-        }
-    }
-
-    for index in 1..10_000 {
-        let name = if index == 1 {
-            stem.clone()
-        } else {
-            format!("{stem} ({index})")
-        };
-        let file_name = extension
-            .map(|extension| format!("{name}.{extension}"))
-            .unwrap_or(name);
-        let candidate = parent.join(file_name);
-        if current_path.is_some_and(|current| paths_equal(&candidate, current))
-            || !candidate.exists()
-        {
-            return Ok(candidate);
-        }
-    }
-
-    Err("无法生成可用文件名".into())
-}
-
-fn workspace_path_result(path: PathBuf) -> WorkspacePathResult {
-    WorkspacePathResult {
-        path: path.to_string_lossy().to_string(),
-    }
-}
-
-#[tauri::command]
-fn create_workspace_folder(
-    app: AppHandle,
-    parent_path: Option<String>,
-    name: String,
-) -> Result<WorkspacePathResult, String> {
-    let parent = workspace_parent_path(&app, parent_path)?;
-    let output = unique_workspace_path(&parent, &name, None, None)?;
-    fs::create_dir(&output).map_err(|error| error.to_string())?;
-    Ok(workspace_path_result(output))
-}
-
-#[tauri::command]
-fn rename_workspace_folder(
-    app: AppHandle,
-    path: String,
-    name: String,
-) -> Result<WorkspacePathResult, String> {
-    let current = workspace_entry_path(&app, &path)?;
-    if !current.is_dir() {
-        return Err("目标不是应用工作区文件夹".into());
-    }
-    let parent = current
-        .parent()
-        .ok_or_else(|| "无法确定父文件夹".to_string())?;
-    let output = unique_workspace_path(parent, &name, None, Some(&current))?;
-    if !paths_equal(&current, &output) {
-        fs::rename(&current, &output).map_err(|error| error.to_string())?;
-    }
-    Ok(workspace_path_result(output))
-}
-
-#[tauri::command]
-fn read_memo(app: AppHandle, path: String) -> Result<String, String> {
-    let path = workspace_entry_path(&app, &path)?;
-    if path.is_dir()
-        || !path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-    {
-        return Err("目标不是备忘录文件".into());
-    }
-    fs::read_to_string(path).map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-fn save_memo(
-    app: AppHandle,
-    path: Option<String>,
-    parent_path: Option<String>,
-    name: String,
-    content: String,
-) -> Result<WorkspacePathResult, String> {
-    let parent = workspace_parent_path(&app, parent_path)?;
-    let output = match path.filter(|path| !path.trim().is_empty()) {
-        Some(path) => {
-            let current = workspace_entry_path(&app, &path)?;
-            if current.is_dir() {
-                return Err("目标不是备忘录文件".into());
-            }
-            let output = unique_workspace_path(&parent, &name, Some("md"), Some(&current))?;
-            if !paths_equal(&current, &output) {
-                fs::rename(&current, &output).map_err(|error| error.to_string())?;
-            }
-            output
-        }
-        None => unique_workspace_path(&parent, &name, Some("md"), None)?,
-    };
-    fs::write(&output, content).map_err(|error| error.to_string())?;
-    Ok(workspace_path_result(output))
-}
-
-#[tauri::command]
-fn move_workspace_file(
-    app: AppHandle,
-    path: String,
-    destination_path: String,
-) -> Result<WorkspacePathResult, String> {
-    let source = workspace_entry_path(&app, &path)?;
-    if source.is_dir() {
-        return Err("只能移动工作区中的文件".into());
-    }
-    let destination = workspace_entry_path(&app, &destination_path)?;
-    if !destination.is_dir() {
-        return Err("目标不是文件夹".into());
-    }
-    let output = move_file_to_directory(&source, &destination)?;
-    Ok(workspace_path_result(output))
-}
-
-fn move_file_to_directory(source: &Path, destination: &Path) -> Result<PathBuf, String> {
-    if !source.is_file() {
-        return Err("只能移动工作区中的文件".into());
-    }
-    if !destination.is_dir() {
-        return Err("目标不是文件夹".into());
-    }
-    let source_parent = source
-        .parent()
-        .ok_or_else(|| "无法确定父文件夹".to_string())?;
-    if paths_equal(source_parent, destination) {
-        return Ok(source.to_path_buf());
-    }
-    let stem = source
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| "文件名无效".to_string())?;
-    let extension = source.extension().and_then(|value| value.to_str());
-    let output = unique_workspace_path(destination, stem, extension, None)?;
-    fs::rename(source, &output).map_err(|error| error.to_string())?;
-    Ok(output)
-}
-
-fn copy_shortcut_to_directory(
-    source: &Path,
-    destination: &Path,
-    name: &str,
-) -> Result<PathBuf, String> {
-    if !source.is_file() {
-        return Err("快捷方式文件不存在".into());
-    }
-    if !destination.is_dir() {
-        return Err("快捷方式备份目录不可用".into());
-    }
-    let output = unique_workspace_path(destination, name, Some("lnk"), None)?;
-    fs::copy(source, &output).map_err(|error| error.to_string())?;
-    Ok(output)
-}
-
-fn copy_internet_shortcut_to_directory(
-    source: &Path,
-    destination: &Path,
-    name: &str,
-) -> Result<PathBuf, String> {
-    if !source.is_file() {
-        return Err("网址快捷方式文件不存在".into());
-    }
-    if !destination.is_dir() {
-        return Err("快捷方式目标目录不可用".into());
-    }
-    let output = unique_workspace_path(destination, name, Some("url"), None)?;
-    fs::copy(source, &output).map_err(|error| error.to_string())?;
-    Ok(output)
-}
-
-fn internal_shortcuts_directory(app: &AppHandle) -> Result<PathBuf, String> {
-    let root = canonical_workspace_root(app)?;
-    let directory = root.join(INTERNAL_SHORTCUTS_DIR);
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let directory = fs::canonicalize(directory).map_err(|error| error.to_string())?;
-    if paths_equal(&directory, &root) || !directory.starts_with(&root) {
-        return Err("快捷方式备份目录不在应用工作区中".into());
-    }
-    Ok(directory)
-}
-
-#[tauri::command]
-fn backup_shortcut(
-    app: AppHandle,
-    source_path: String,
-    name: String,
-) -> Result<WorkspacePathResult, String> {
-    let source_path = sanitize_path(&source_path);
-    if !is_shortcut_path(&source_path) && !is_internet_shortcut_path(&source_path) {
-        return Err("只能备份 Windows 快捷方式文件".into());
-    }
-    let source =
-        fs::canonicalize(&source_path).map_err(|error| format!("快捷方式文件不可用：{error}"))?;
-    if !source.is_file() {
-        return Err("快捷方式文件不存在".into());
-    }
-
-    let root = canonical_workspace_root(&app)?;
-    if source.starts_with(&root) && !paths_equal(&source, &root) {
-        return Ok(workspace_path_result(source));
-    }
-
-    let destination = internal_shortcuts_directory(&app)?;
-    if is_internet_shortcut_path(&source_path) {
-        copy_internet_shortcut_to_directory(&source, &destination, &name).map(workspace_path_result)
-    } else {
-        copy_shortcut_to_directory(&source, &destination, &name).map(workspace_path_result)
-    }
-}
-
-#[tauri::command]
-fn create_workspace_shortcut(
-    app: AppHandle,
-    source_path: String,
-    args: String,
-    destination_path: Option<String>,
-    name: String,
-) -> Result<WorkspacePathResult, String> {
-    let destination = workspace_parent_path(&app, destination_path)?;
-
-    let source_path = sanitize_path(&source_path);
-    if is_shortcut_path(&source_path) {
-        if let Ok(managed_shortcut) = workspace_entry_path(&app, &source_path) {
-            if managed_shortcut.is_file() {
-                return move_file_to_directory(&managed_shortcut, &destination)
-                    .map(workspace_path_result);
-            }
-        }
-
-        let source = fs::canonicalize(&source_path)
-            .map_err(|error| format!("快捷方式文件不可用：{error}"))?;
-        return copy_shortcut_to_directory(&source, &destination, &name).map(workspace_path_result);
-    }
-
-    if is_internet_shortcut_path(&source_path) {
-        if let Ok(managed_shortcut) = workspace_entry_path(&app, &source_path) {
-            if managed_shortcut.is_file() {
-                return move_file_to_directory(&managed_shortcut, &destination)
-                    .map(workspace_path_result);
-            }
-        }
-
-        let source = fs::canonicalize(&source_path)
-            .map_err(|error| format!("网址快捷方式文件不可用：{error}"))?;
-        return copy_internet_shortcut_to_directory(&source, &destination, &name)
-            .map(workspace_path_result);
-    }
-
-    if is_url_path(&source_path) {
-        let output = unique_workspace_path(&destination, &name, Some("url"), None)?;
-        write_internet_shortcut(&source_path, &output)?;
-        return Ok(workspace_path_result(output));
-    }
-
-    let (target, shortcut_args) = if is_shortcut_path(&source_path) {
-        resolve_shortcut_native(&source_path)?
-    } else {
-        (source_path, args)
-    };
-    let output = unique_workspace_path(&destination, &name, Some("lnk"), None)?;
-    create_shortcut_native(&target, &shortcut_args, &output)?;
-    Ok(workspace_path_result(output))
-}
-
-fn write_internet_shortcut(url: &str, output: &Path) -> Result<(), String> {
-    let url = url.replace(['\r', '\n'], "");
-    if !is_url_path(&url) {
-        return Err("网址必须以 http:// 或 https:// 开头".into());
-    }
-    fs::write(output, format!("[InternetShortcut]\r\nURL={url}\r\n"))
-        .map_err(|error| error.to_string())
-}
-
-fn read_internet_shortcut_url(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let text = if bytes.starts_with(&[0xff, 0xfe]) {
-        let units = bytes[2..]
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect::<Vec<_>>();
-        String::from_utf16_lossy(&units)
-    } else if bytes.starts_with(&[0xfe, 0xff]) {
-        let units = bytes[2..]
-            .chunks_exact(2)
-            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
-            .collect::<Vec<_>>();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("url") {
-            let url = value.trim().trim_matches('\0');
-            if is_valid_internet_shortcut_url(url) {
-                return Ok(url.to_string());
-            }
-        }
-    }
-    Err("网址快捷方式中没有有效的 URL".into())
-}
-
-#[tauri::command]
-fn recycle_workspace_path(app: AppHandle, path: String) -> Result<bool, String> {
-    let root = workspace_root(&app);
-    if !root.exists() {
-        return Ok(false);
-    }
-    let root = fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let path = PathBuf::from(sanitize_path(&path));
-    if !path.exists() {
-        return Ok(false);
-    }
-    let path = fs::canonicalize(path).map_err(|error| error.to_string())?;
-    if paths_equal(&path, &root) || !path.starts_with(&root) {
-        return Ok(false);
-    }
-    recycle_path_native(&shell_compatible_path(&path))?;
-    Ok(true)
-}
-
-fn shell_compatible_path(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    let lower = text.to_ascii_lowercase();
-    if lower.starts_with("\\\\?\\unc\\") {
-        return PathBuf::from(format!("\\\\{}", &text[8..]));
-    }
-    if lower.starts_with("\\\\?\\") {
-        return PathBuf::from(&text[4..]);
-    }
-    path.to_path_buf()
+    storage::atomic_write(path, &text, valid_existing)
 }
 
 fn apply_saved_window_size(app: &AppHandle, data: &LauncherData) {
-    let Some(size) = &data.settings.window_size else {
+    let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if size.width < 980 || size.height < 680 {
-        return;
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.set_size(PhysicalSize::new(size.width, size.height));
-    }
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    let (max_width, max_height) = monitor
+        .as_ref()
+        .map(|m| {
+            (
+                m.work_area().size.width as f64 / scale,
+                m.work_area().size.height as f64 / scale,
+            )
+        })
+        .unwrap_or((1100.0, 720.0));
+    let (width, height) = data
+        .settings
+        .window_size
+        .as_ref()
+        .map(|s| {
+            let factor = if s.logical { 1.0 } else { scale };
+            (f64::from(s.width) / factor, f64::from(s.height) / factor)
+        })
+        .unwrap_or((1100.0, 720.0));
+    let _ = window.set_min_size(Some(LogicalSize::new(
+        640.0_f64.min(max_width),
+        420.0_f64.min(max_height),
+    )));
+    let _ = window.set_size(LogicalSize::new(
+        width.max(640.0).min(max_width),
+        height.max(420.0).min(max_height),
+    ));
+    let _ = window.center();
 }
 
 fn should_close_to_tray(app: &AppHandle) -> bool {
@@ -1015,6 +687,31 @@ fn should_close_to_tray(app: &AppHandle) -> bool {
         .lock()
         .map(|state| state.close_to_tray)
         .unwrap_or(true)
+}
+
+fn fit_current_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(Some(monitor)), Ok(size)) = (window.current_monitor(), window.inner_size()) else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let available = monitor.work_area().size;
+    let _ = window.set_min_size(Some(LogicalSize::new(
+        640.0_f64.min(available.width as f64 / scale),
+        420.0_f64.min(available.height as f64 / scale),
+    )));
+    if size.width > available.width || size.height > available.height {
+        let _ = window.set_size(LogicalSize::new(
+            size.width.min(available.width) as f64 / scale,
+            size.height.min(available.height) as f64 / scale,
+        ));
+        let _ = window.center();
+    }
 }
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -1062,290 +759,198 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 fn normalize_hotkey(value: &str) -> String {
     value
-        .replace("Control", "Ctrl")
         .replace("CommandOrControl", "Ctrl")
         .replace("CmdOrControl", "Ctrl")
+        .replace("Control", "Ctrl")
         .replace(' ', "")
 }
 
+fn replace_hotkey(app: &AppHandle, previous: &str, next: &str) -> Result<(), String> {
+    let previous = normalize_hotkey(previous);
+    let next = normalize_hotkey(next);
+    if previous == next {
+        return Ok(());
+    }
+    if !next.is_empty() {
+        app.global_shortcut()
+            .register(next.as_str())
+            .map_err(|e| format!("热键不可用（{next}）：{e}"))?;
+    }
+    if !previous.is_empty() {
+        if let Err(error) = app.global_shortcut().unregister(previous.as_str()) {
+            if !next.is_empty() {
+                let _ = app.global_shortcut().unregister(next.as_str());
+            }
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
+}
+
 fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
-    let shortcut = normalize_hotkey(hotkey);
-    app.global_shortcut()
-        .unregister_all()
-        .map_err(|error| error.to_string())?;
-    app.global_shortcut()
-        .register(shortcut.as_str())
-        .map_err(|error| error.to_string())
+    let previous = app
+        .state::<Mutex<AppState>>()
+        .lock()
+        .map_err(|_| "热键状态不可用")?
+        .current_hotkey
+        .clone();
+    replace_hotkey(app, &previous, hotkey)?;
+    app.state::<Mutex<AppState>>()
+        .lock()
+        .map_err(|_| "热键状态不可用")?
+        .current_hotkey = normalize_hotkey(hotkey);
+    Ok(())
 }
 
 #[tauri::command]
-fn load_data(app: AppHandle) -> Result<DataEnvelope, String> {
-    let path = state_path(&app);
-    let mut data = read_data(&path)?;
-    normalize_data(&mut data);
-
-    let writable = write_data(&path, &data).is_ok();
-    let message = if writable {
-        None
-    } else {
-        Some("exe 所在目录不可写，请移动到可写目录或以合适权限运行。".into())
-    };
-
-    Ok(DataEnvelope {
-        data,
-        data_path: path.to_string_lossy().to_string(),
-        writable,
-        message,
+async fn load_data(app: AppHandle) -> Result<DataEnvelope, String> {
+    jobs::run(move || {
+        let _operation = workspace_journal::OPERATION_LOCK
+            .lock()
+            .map_err(|_| "工作区状态不可用")?;
+        let path = state_path(&app);
+        let data = read_data(&path)?;
+        allow_configured_icons(&app, &data, &path)?;
+        let writable = path.parent().is_some_and(storage::writable_directory);
+        let state_handle = app.state::<Mutex<AppState>>();
+        let mut state = state_handle.lock().map_err(|_| "数据状态不可用")?;
+        state.data = Some(data.clone());
+        let mut warnings = state.startup_warnings.clone();
+        let message = if !writable {
+            Some("数据目录不可写，已阻止修改。请检查目录权限。".into())
+        } else if fs::read(&path)
+            .is_ok_and(|bytes| serde_json::from_slice::<LauncherData>(&bytes).is_err())
+        {
+            Some("已从备份恢复，原损坏文件将在下次提交时另存。".into())
+        } else if state.current_hotkey.is_empty() {
+            Some("全局热键不可用，请在设置中更换组合。".into())
+        } else {
+            None
+        };
+        warnings.extend(message);
+        Ok(DataEnvelope {
+            data,
+            data_path: path.to_string_lossy().to_string(),
+            writable,
+            message: (!warnings.is_empty()).then(|| warnings.join("；")),
+        })
     })
+    .await
 }
 
 #[tauri::command]
-fn save_data(app: AppHandle, mut data: LauncherData) -> Result<(), String> {
-    normalize_data(&mut data);
-    let path = state_path(&app);
-    normalize_icon_paths(&mut data, &path);
-    // Keep the cached flags in sync so subsequent close/blur checks are free.
-    if let Ok(mut state) = app.state::<Mutex<AppState>>().lock() {
+async fn save_data(app: AppHandle, mut data: LauncherData) -> Result<(), String> {
+    jobs::run(move || {
+        let _operation = workspace_journal::OPERATION_LOCK
+            .lock()
+            .map_err(|_| "工作区状态不可用")?;
+        normalize_data(&mut data);
+        let state_handle = app.state::<Mutex<AppState>>();
+        let mut state = state_handle.lock().map_err(|_| "数据状态不可用")?;
+        let previous = state
+            .data
+            .clone()
+            .ok_or("尚未成功读取数据，禁止覆盖原文件")?;
+        let previous_items: std::collections::HashMap<_, _> = previous
+            .items
+            .iter()
+            .map(|item| (item.id.as_str(), item))
+            .collect();
+        for item in &mut data.items {
+            if let Some(old) = previous_items.get(item.id.as_str()) {
+                item.launch_count = item.launch_count.max(old.launch_count);
+            }
+        }
+        workspace_journal::recover(&mut data, &state.data_path)?;
+        normalize_icon_paths(&mut data, &state.data_path);
+        allow_configured_icons(&app, &data, &state.data_path)?;
+        let old_hotkey = state.current_hotkey.clone();
+        replace_hotkey(&app, &old_hotkey, &data.settings.hotkey)?;
+        let result =
+            sync_startup(&previous, &data).and_then(|_| write_data(&state.data_path, &data));
+        if let Err(error) = result {
+            let startup_rollback = sync_startup(&data, &previous).err();
+            let hotkey_rollback = replace_hotkey(&app, &data.settings.hotkey, &old_hotkey).err();
+            return Err(format!(
+                "{error}{}{}",
+                startup_rollback
+                    .map(|e| format!("；自启动恢复失败：{e}"))
+                    .unwrap_or_default(),
+                hotkey_rollback
+                    .map(|e| format!("；热键恢复失败：{e}"))
+                    .unwrap_or_default()
+            ));
+        }
+        state.current_hotkey = normalize_hotkey(&data.settings.hotkey);
         state.close_to_tray = data.settings.close_to_tray;
         state.auto_hide_on_blur = data.settings.auto_hide_on_blur;
-    }
-    write_data(&path, &data)
-}
-
-fn update_http_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent(format!("Quick Launcher/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| format!("无法创建更新请求：{error}"))
-}
-
-fn fetch_latest_release() -> Result<GiteeRelease, String> {
-    let response = update_http_client()?
-        .get(GITEE_LATEST_RELEASE_URL)
-        .send()
-        .map_err(|error| format!("检查更新失败：{error}"))?
-        .error_for_status()
-        .map_err(|error| format!("检查更新失败：{error}"))?;
-    let body = response
-        .text()
-        .map_err(|error| format!("无法读取更新信息：{error}"))?;
-    serde_json::from_str(&body).map_err(|error| format!("无法解析更新信息：{error}"))
-}
-
-fn release_version(release: &GiteeRelease) -> Result<semver::Version, String> {
-    let tag = release.tag_name.trim();
-    let version = tag
-        .strip_prefix('v')
-        .or_else(|| tag.strip_prefix('V'))
-        .unwrap_or(tag);
-    semver::Version::parse(version).map_err(|error| format!("更新版本号无效：{error}"))
-}
-
-fn current_version() -> semver::Version {
-    semver::Version::parse(env!("CARGO_PKG_VERSION"))
-        .expect("Cargo package version must be valid semver")
-}
-
-fn portable_update_asset(release: &GiteeRelease) -> Result<&GiteeReleaseAsset, String> {
-    release
-        .assets
-        .iter()
-        .find(|asset| asset.name.eq_ignore_ascii_case("quick-launcher.exe"))
-        .ok_or_else(|| "最新版本没有可直接更新的 quick-launcher.exe".into())
-}
-
-fn installer_update_asset(release: &GiteeRelease) -> Result<&GiteeReleaseAsset, String> {
-    release
-        .assets
-        .iter()
-        .find(|asset| {
-            let name = asset.name.to_ascii_lowercase();
-            name.ends_with("-setup.exe") && name.contains("quick launcher")
-        })
-        .ok_or_else(|| "当前安装目录不可写，且最新版本没有可用安装包".into())
-}
-
-fn trusted_release_download_url(asset: &GiteeReleaseAsset) -> Result<&str, String> {
-    if !asset
-        .browser_download_url
-        .starts_with(GITEE_RELEASE_DOWNLOAD_PREFIX)
-    {
-        return Err("更新下载地址不受信任".into());
-    }
-    Ok(&asset.browser_download_url)
-}
-
-fn check_for_update_sync() -> Result<Option<UpdateInfo>, String> {
-    let release = fetch_latest_release()?;
-    if release.prerelease {
-        return Ok(None);
-    }
-    let latest = release_version(&release)?;
-    if latest <= current_version() {
-        return Ok(None);
-    }
-    trusted_release_download_url(portable_update_asset(&release)?)?;
-    Ok(Some(UpdateInfo {
-        version: latest.to_string(),
-        notes: release.body.trim().to_string(),
-    }))
-}
-
-#[tauri::command]
-async fn check_for_update() -> Result<Option<UpdateInfo>, String> {
-    tauri::async_runtime::spawn_blocking(check_for_update_sync)
-        .await
-        .map_err(|error| format!("检查更新任务失败：{error}"))?
-}
-
-fn download_release_asset(url: &str, output: &Path) -> Result<(), String> {
-    let mut response = update_http_client()?
-        .get(url)
-        .send()
-        .map_err(|error| format!("下载更新失败：{error}"))?
-        .error_for_status()
-        .map_err(|error| format!("下载更新失败：{error}"))?;
-    let mut file =
-        fs::File::create(output).map_err(|error| format!("无法创建更新文件：{error}"))?;
-    copy(&mut response, &mut file).map_err(|error| format!("写入更新文件失败：{error}"))?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn is_parent_writable(path: &Path) -> bool {
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or_default();
-    let probe = parent.join(format!(
-        ".quick-launcher-update-{}-{stamp}.tmp",
-        std::process::id()
-    ));
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = fs::remove_file(probe);
-            true
+        state.data = Some(data);
+        if let Err(error) = workspace_journal::clear(&state.data_path) {
+            eprintln!("Workspace journal cleanup failed: {error}");
         }
-        Err(_) => false,
+        Ok(())
+    })
+    .await
+}
+
+fn sync_startup(previous: &LauncherData, next: &LauncherData) -> Result<(), String> {
+    let previous_enabled: std::collections::HashSet<_> = previous
+        .items
+        .iter()
+        .filter(|item| item.auto_start)
+        .map(|item| item.id.as_str())
+        .collect();
+    let next_enabled: std::collections::HashSet<_> = next
+        .items
+        .iter()
+        .filter(|item| item.auto_start)
+        .map(|item| item.id.as_str())
+        .collect();
+    if previous.settings.auto_start != next.settings.auto_start
+        || previous.settings.start_minimized_to_tray != next.settings.start_minimized_to_tray
+    {
+        set_startup_enabled(
+            next.settings.auto_start,
+            next.settings.start_minimized_to_tray,
+        )?;
     }
-}
-
-#[cfg(windows)]
-fn escape_batch_path(path: &Path) -> String {
-    path.to_string_lossy().replace('%', "%%")
-}
-
-#[cfg(windows)]
-fn schedule_windows_update(
-    current_exe: &Path,
-    downloaded: &Path,
-    use_installer: bool,
-) -> Result<(), String> {
-    let script = downloaded
-        .parent()
-        .ok_or_else(|| "无法创建更新脚本".to_string())?
-        .join("apply-update.cmd");
-    let current = escape_batch_path(current_exe);
-    let downloaded = escape_batch_path(downloaded);
-    let commands = if use_installer {
-        format!("start \"\" /wait \"{downloaded}\" /S\r\nstart \"\" \"{current}\"\r\n")
-    } else {
-        format!("copy /Y \"{downloaded}\" \"{current}\" >nul\r\nstart \"\" \"{current}\"\r\n")
-    };
-    fs::write(
-        &script,
-        format!("@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n{commands}del \"%~f0\"\r\n"),
-    )
-    .map_err(|error| format!("无法写入更新脚本：{error}"))?;
-    Command::new("cmd")
-        .arg("/C")
-        .arg("call")
-        .arg(&script)
-        .spawn()
-        .map_err(|error| format!("无法启动更新程序：{error}"))?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn prepare_update(requested_version: &str) -> Result<(), String> {
-    let release = fetch_latest_release()?;
-    let latest = release_version(&release)?;
-    let requested = semver::Version::parse(requested_version.trim())
-        .map_err(|error| format!("请求的更新版本无效：{error}"))?;
-    if release.prerelease || latest != requested || latest <= current_version() {
-        return Err("更新信息已变化，请重新检查更新".into());
+    for item in &previous.items {
+        if item.auto_start && !next_enabled.contains(item.id.as_str()) {
+            set_launcher_item_startup(&item.id, false, "", "", &TargetType::Program, None)?;
+        }
     }
-
-    let current_exe =
-        std::env::current_exe().map_err(|error| format!("无法定位当前程序：{error}"))?;
-    let use_installer = !is_parent_writable(&current_exe);
-    let asset = if use_installer {
-        installer_update_asset(&release)?
-    } else {
-        portable_update_asset(&release)?
-    };
-    let url = trusted_release_download_url(asset)?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|value| value.as_nanos())
-        .unwrap_or_default();
-    let update_dir = std::env::temp_dir().join(format!(
-        "quick-launcher-update-{}-{}-{stamp}",
-        latest,
-        std::process::id()
-    ));
-    fs::create_dir_all(&update_dir).map_err(|error| format!("无法创建更新目录：{error}"))?;
-    let download_path = update_dir.join(if use_installer {
-        "setup.exe"
-    } else {
-        "quick-launcher.exe"
-    });
-    if let Err(error) = download_release_asset(url, &download_path) {
-        let _ = fs::remove_dir_all(&update_dir);
-        return Err(error);
+    for item in &next.items {
+        if item.auto_start && !previous_enabled.contains(item.id.as_str()) {
+            set_launcher_item_startup(
+                &item.id,
+                true,
+                &item.path,
+                &item.args,
+                item.target_type.as_ref().unwrap_or(&TargetType::Program),
+                item.shortcut_path.as_deref(),
+            )?;
+        }
     }
-    schedule_windows_update(&current_exe, &download_path, use_installer)
-}
-
-#[cfg(not(windows))]
-fn prepare_update(_requested_version: &str) -> Result<(), String> {
-    Err("自动更新仅支持 Windows".into())
-}
-
-#[tauri::command]
-async fn install_update(app: AppHandle, version: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || prepare_update(&version))
-        .await
-        .map_err(|error| format!("更新任务失败：{error}"))??;
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        app.exit(0);
-    });
     Ok(())
 }
 
 #[tauri::command]
-fn choose_target(target_type: TargetType) -> Result<Option<String>, String> {
-    let picked = match target_type {
-        TargetType::Folder => rfd::FileDialog::new().pick_folder(),
-        TargetType::Program => rfd::FileDialog::new()
-            .add_filter("程序", &["exe"])
-            .add_filter("快捷方式", &["lnk", "link", "url"])
-            .pick_file(),
-        TargetType::Shortcut => rfd::FileDialog::new()
-            .add_filter("快捷方式", &["lnk", "link", "url"])
-            .pick_file(),
-        TargetType::Url => None,
-    };
-    Ok(picked.map(|path| path.to_string_lossy().to_string()))
+async fn choose_target(target_type: TargetType) -> Result<Option<String>, String> {
+    jobs::run(move || {
+        let picked = match target_type {
+            TargetType::Folder => rfd::FileDialog::new().pick_folder(),
+            TargetType::Program => rfd::FileDialog::new()
+                .add_filter("程序", &["exe"])
+                .add_filter("快捷方式", &["lnk", "link", "url"])
+                .pick_file(),
+            TargetType::Shortcut => rfd::FileDialog::new()
+                .add_filter("快捷方式", &["lnk", "link", "url"])
+                .pick_file(),
+            TargetType::Url => None,
+        };
+        Ok(picked.map(|path| path.to_string_lossy().to_string()))
+    })
+    .await
 }
 
 fn is_shortcut_path(path: &str) -> bool {
@@ -1410,36 +1015,39 @@ fn infer_target_type(path: &str) -> TargetType {
 }
 
 #[tauri::command]
-fn resolve_target(path: String) -> Result<ResolvedTarget, String> {
-    let path = sanitize_path(&path);
-    if is_url_path(&path) {
-        return Ok(ResolvedTarget {
-            target_type: TargetType::Url,
-            path,
-            args: String::new(),
-        });
-    }
-    if is_internet_shortcut_path(&path) {
-        return Ok(ResolvedTarget {
-            target_type: TargetType::Shortcut,
-            path,
-            args: String::new(),
-        });
-    }
-    if !is_shortcut_path(&path) {
-        return Ok(ResolvedTarget {
-            target_type: infer_target_type(&path),
-            path,
-            args: String::new(),
-        });
-    }
+async fn resolve_target(path: String) -> Result<ResolvedTarget, String> {
+    jobs::run(move || {
+        let path = sanitize_path(&path);
+        if is_url_path(&path) {
+            return Ok(ResolvedTarget {
+                target_type: TargetType::Url,
+                path,
+                args: String::new(),
+            });
+        }
+        if is_internet_shortcut_path(&path) {
+            return Ok(ResolvedTarget {
+                target_type: TargetType::Shortcut,
+                path,
+                args: String::new(),
+            });
+        }
+        if !is_shortcut_path(&path) {
+            return Ok(ResolvedTarget {
+                target_type: infer_target_type(&path),
+                path,
+                args: String::new(),
+            });
+        }
 
-    let (resolved_path, args) = resolve_shortcut_native(&path)?;
-    Ok(ResolvedTarget {
-        target_type: infer_target_type(&resolved_path),
-        path: resolved_path,
-        args,
+        let (resolved_path, args) = resolve_shortcut_native(&path)?;
+        Ok(ResolvedTarget {
+            target_type: infer_target_type(&resolved_path),
+            path: resolved_path,
+            args,
+        })
     })
+    .await
 }
 
 #[cfg(not(windows))]
@@ -1449,7 +1057,7 @@ fn resolve_shortcut_native(_path: &str) -> Result<(String, String), String> {
 
 #[cfg(windows)]
 fn resolve_shortcut_native(path: &str) -> Result<(String, String), String> {
-    resolve_shortcut_shell_link(path).or_else(|_| resolve_shortcut_wscript(path))
+    resolve_shortcut_shell_link(path)
 }
 
 #[cfg(windows)]
@@ -1491,30 +1099,46 @@ fn resolve_shortcut_shell_link(path: &str) -> Result<(String, String), String> {
 }
 
 #[cfg(windows)]
-fn resolve_shortcut_wscript(path: &str) -> Result<(String, String), String> {
-    let escaped_path = path.replace('\'', "''");
-    let script = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{escaped_path}'); [Console]::OutputEncoding=[Text.Encoding]::UTF8; Write-Output $s.TargetPath; Write-Output $s.Arguments"
-    );
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .map_err(|error| error.to_string())?;
-
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+fn edit_shortcut_native(source: &Path, args: &str, output: &Path) -> Result<(), String> {
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| e.to_string())?;
+            let persist: IPersistFile = link.cast().map_err(|e| e.to_string())?;
+            let source_wide = wide_path(&source.to_string_lossy());
+            persist
+                .Load(PCWSTR(source_wide.as_ptr()), STGM_READ)
+                .map_err(|e| e.to_string())?;
+            let arguments = wide_path(args);
+            link.SetArguments(PCWSTR(arguments.as_ptr()))
+                .map_err(|e| e.to_string())?;
+            let temporary = output.with_extension(format!(
+                "{}.lnk",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let temporary_wide = wide_path(&temporary.to_string_lossy());
+            let saved = persist
+                .Save(PCWSTR(temporary_wide.as_ptr()), true)
+                .map_err(|e| e.to_string())
+                .and_then(|_| fs::read(&temporary).map_err(|e| e.to_string()))
+                .and_then(|bytes| storage::atomic_write(output, &bytes, true));
+            let _ = fs::remove_file(temporary);
+            saved
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        result
     }
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut lines = stdout.lines();
-    let resolved_path = lines.next().unwrap_or_default().trim().to_string();
-    let args = lines.next().unwrap_or_default().trim().to_string();
-
-    if resolved_path.is_empty() {
-        Err("Shortcut target is empty".into())
-    } else {
-        Ok((resolved_path, args))
-    }
+#[cfg(not(windows))]
+fn edit_shortcut_native(_source: &Path, _args: &str, _output: &Path) -> Result<(), String> {
+    Err("Shortcut editing is only available on Windows".into())
 }
 
 #[cfg(windows)]
@@ -1561,22 +1185,59 @@ fn create_shortcut_native(_target: &str, _args: &str, _output: &Path) -> Result<
 
 #[cfg(windows)]
 fn recycle_path_native(path: &Path) -> Result<(), String> {
-    let mut from = wide_path(&path.to_string_lossy());
-    from.push(0);
-    let mut operation = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0) as u16,
-        ..Default::default()
+    use windows::Win32::{
+        Storage::FileSystem::GetDriveTypeW,
+        UI::Shell::{
+            FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+            FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_NOERRORUI,
+        },
     };
-    let result = unsafe { SHFileOperationW(&mut operation) };
-    if result != 0 {
-        return Err(format!("移入回收站失败：{result}"));
+    let display = shell_compatible_path(path).to_string_lossy().into_owned();
+    if display.starts_with("\\\\") || display.len() < 3 {
+        return Err("网络目录无法保证回收站恢复，请在资源管理器中手动处理".into());
     }
-    if operation.fAnyOperationsAborted.as_bool() {
-        return Err("已取消移入回收站".into());
+    let drive = wide_path(&display[..3]);
+    if unsafe { GetDriveTypeW(PCWSTR(drive.as_ptr())) } != 3 {
+        return Err("仅在本地固定磁盘上提供回收站删除，请在资源管理器中手动处理".into());
     }
-    Ok(())
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| {
+            let operation: IFileOperation =
+                CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| e.to_string())?;
+            operation
+                .SetOperationFlags(
+                    FOFX_RECYCLEONDELETE
+                        | FOFX_EARLYFAILURE
+                        | FOF_NOCONFIRMATION
+                        | FOF_SILENT
+                        | FOF_NOERRORUI,
+                )
+                .map_err(|e| e.to_string())?;
+            let path = wide_path(&display);
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None)
+                .map_err(|e| e.to_string())?;
+            operation
+                .DeleteItem(&item, None)
+                .map_err(|e| e.to_string())?;
+            operation
+                .PerformOperations()
+                .map_err(|e| format!("移入回收站失败：{e}"))?;
+            if operation
+                .GetAnyOperationsAborted()
+                .map_err(|e| e.to_string())?
+                .as_bool()
+            {
+                return Err("已取消移入回收站".into());
+            }
+            Ok(())
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+        result
+    }
 }
 
 #[cfg(not(windows))]
@@ -1585,26 +1246,36 @@ fn recycle_path_native(_path: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn choose_icon() -> Result<Option<String>, String> {
-    Ok(rfd::FileDialog::new()
-        .add_filter(
-            "图标来源",
-            &["png", "jpg", "jpeg", "ico", "exe", "lnk", "link"],
-        )
-        .add_filter("程序", &["exe"])
-        .add_filter("快捷方式", &["lnk", "link"])
-        .add_filter("图片", &["png", "jpg", "jpeg", "ico"])
-        .pick_file()
-        .map(|path| path.to_string_lossy().to_string()))
+async fn choose_icon() -> Result<Option<String>, String> {
+    jobs::run(move || {
+        Ok(rfd::FileDialog::new()
+            .add_filter(
+                "图标来源",
+                &["png", "jpg", "jpeg", "ico", "exe", "lnk", "link"],
+            )
+            .add_filter("程序", &["exe"])
+            .add_filter("快捷方式", &["lnk", "link"])
+            .add_filter("图片", &["png", "jpg", "jpeg", "ico"])
+            .pick_file()
+            .map(|path| path.to_string_lossy().to_string()))
+    })
+    .await
 }
 
 #[tauri::command]
-fn extract_icon(app: AppHandle, path: String, item_id: String) -> Result<Option<String>, String> {
-    let path = sanitize_path(&path);
-    match extract_icon_native(&app, &path, &item_id) {
-        Ok(icon_path) => Ok(Some(icon_path)),
-        Err(_) => Ok(None),
-    }
+async fn extract_icon(
+    app: AppHandle,
+    path: String,
+    item_id: String,
+) -> Result<Option<String>, String> {
+    jobs::run(move || {
+        let path = sanitize_path(&path);
+        match extract_icon_native(&app, &path, &item_id) {
+            Ok(icon_path) => Ok(Some(icon_path)),
+            Err(_) => Ok(None),
+        }
+    })
+    .await
 }
 
 fn is_image_icon_file(path: &Path) -> bool {
@@ -1638,13 +1309,16 @@ fn icon_file_stem(item_id: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn store_icon(app: AppHandle, path: String, item_id: String) -> Result<String, String> {
-    let data_path = state_path(&app);
+async fn store_icon(app: AppHandle, path: String, item_id: String) -> Result<String, String> {
+    jobs::run(move || store_icon_file(&state_path(&app), &path, &item_id)).await
+}
+
+fn store_icon_file(data_path: &Path, path: &str, item_id: &str) -> Result<String, String> {
     let root = data_path
         .parent()
         .ok_or_else(|| "无法定位应用目录".to_string())?;
     let root = fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let requested = PathBuf::from(sanitize_path(&path));
+    let requested = PathBuf::from(sanitize_path(path));
     let source = if requested.is_absolute() {
         requested
     } else {
@@ -1652,11 +1326,15 @@ fn store_icon(app: AppHandle, path: String, item_id: String) -> Result<String, S
     };
     let source = fs::canonicalize(source).map_err(|error| format!("图标文件不可用：{error}"))?;
 
-    if let Ok(relative_path) = source.strip_prefix(&root) {
-        return Ok(relative_path.to_string_lossy().to_string());
-    }
     if !is_image_icon_file(&source) {
-        return Err("外部图标仅支持 PNG、JPG、JPEG 或 ICO 图片".into());
+        return Err("图标仅支持 PNG、JPG、JPEG 或 ICO 图片".into());
+    }
+    if source.starts_with(root.join("icons")) {
+        return Ok(source
+            .strip_prefix(&root)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .to_string());
     }
 
     let extension = source
@@ -1665,12 +1343,16 @@ fn store_icon(app: AppHandle, path: String, item_id: String) -> Result<String, S
         .map(|extension| extension.to_ascii_lowercase())
         .ok_or_else(|| "图标文件缺少扩展名".to_string())?;
     let relative_path =
-        Path::new("icons").join(format!("{}.{}", icon_file_stem(&item_id)?, extension));
+        Path::new("icons").join(format!("{}.{}", icon_file_stem(item_id)?, extension));
     let output = root.join(&relative_path);
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    fs::copy(&source, &output).map_err(|error| error.to_string())?;
+    storage::atomic_write(
+        &output,
+        &fs::read(&source).map_err(|e| e.to_string())?,
+        false,
+    )?;
     Ok(relative_path.to_string_lossy().to_string())
 }
 
@@ -1872,18 +1554,21 @@ fn hicon_to_png(
 }
 
 #[tauri::command]
-fn launch_target(
+async fn launch_target(
     path: String,
     args: String,
     target_type: TargetType,
     shortcut_path: Option<String>,
 ) -> Result<(), String> {
-    launch_target_native(
-        sanitize_path(&path),
-        args,
-        target_type,
-        shortcut_path.map(|path| sanitize_path(&path)),
-    )
+    jobs::run(move || {
+        launch_target_native(
+            sanitize_path(&path),
+            args,
+            target_type,
+            shortcut_path.map(|path| sanitize_path(&path)),
+        )
+    })
+    .await
 }
 
 fn directory_from_path(path: &Path) -> Result<PathBuf, String> {
@@ -1928,9 +1613,15 @@ fn location_target_path(path: &str, shortcut_path: Option<&str>) -> Result<PathB
 }
 
 #[tauri::command]
-fn open_program_in_explorer(path: String, shortcut_path: Option<String>) -> Result<(), String> {
-    let target = location_target_path(&path, shortcut_path.as_deref())?;
-    open_program_in_explorer_native(&target)
+async fn open_program_in_explorer(
+    path: String,
+    shortcut_path: Option<String>,
+) -> Result<(), String> {
+    jobs::run(move || {
+        let target = location_target_path(&path, shortcut_path.as_deref())?;
+        open_program_in_explorer_native(&target)
+    })
+    .await
 }
 
 #[cfg(windows)]
@@ -1956,10 +1647,13 @@ fn open_program_in_explorer_native(target: &Path) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_program_in_terminal(path: String) -> Result<(), String> {
-    let target = location_target_path(&path, None)?;
-    let directory = directory_from_path(&target)?;
-    open_program_in_terminal_native(&directory)
+async fn open_program_in_terminal(path: String) -> Result<(), String> {
+    jobs::run(move || {
+        let target = location_target_path(&path, None)?;
+        let directory = directory_from_path(&target)?;
+        open_program_in_terminal_native(&directory)
+    })
+    .await
 }
 
 #[cfg(windows)]
@@ -1997,6 +1691,13 @@ fn shell_execute_target_native(
         } else {
             path.to_string()
         };
+    let launch_path = if is_url_path(&launch_path) {
+        launch_path
+    } else {
+        shell_compatible_path(Path::new(&launch_path))
+            .to_string_lossy()
+            .into_owned()
+    };
     let file = wide_path(&launch_path);
     let params = if matches!(target_type, TargetType::Program) && !args.trim().is_empty() {
         Some(wide_path(args.trim()))
@@ -2125,180 +1826,6 @@ fn launch_target_native(
 }
 
 #[tauri::command]
-fn update_hotkey(app: AppHandle, hotkey: String) -> Result<(), String> {
-    register_hotkey(&app, &hotkey)
-}
-
-#[tauri::command]
-fn update_startup(enabled: bool) -> Result<(), String> {
-    set_startup_enabled(enabled)
-}
-
-#[tauri::command]
-fn update_launcher_item_startup(
-    item_id: String,
-    enabled: bool,
-    path: String,
-    args: String,
-    target_type: TargetType,
-    shortcut_path: Option<String>,
-) -> Result<(), String> {
-    set_launcher_item_startup(&item_id, enabled, &path, &args, &target_type, shortcut_path.as_deref())
-}
-
-#[tauri::command]
-fn save_window_size(app: AppHandle, width: u32, height: u32) -> Result<(), String> {
-    if width < 980 || height < 680 {
-        return Ok(());
-    }
-    let path = state_path(&app);
-    let mut data = read_data(&path)?;
-    data.settings.window_size = Some(SavedWindowSize { width, height });
-    write_data(&path, &data)
-}
-
-#[cfg(not(windows))]
-fn set_startup_enabled(_enabled: bool) -> Result<(), String> {
-    Err("Startup registration is only available on Windows".into())
-}
-
-#[cfg(windows)]
-fn set_startup_enabled(enabled: bool) -> Result<(), String> {
-    let subkey = wide_path("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let value_name = wide_path("Quick Launcher");
-    let mut key = windows::Win32::System::Registry::HKEY::default();
-    unsafe {
-        let open_result = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_SET_VALUE,
-            &mut key,
-        );
-        if open_result.0 != 0 {
-            return Err(format!(
-                "Open startup registry key failed: {}",
-                open_result.0
-            ));
-        }
-
-        let result = if enabled {
-            let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-            let command = format!("\"{}\"", exe.to_string_lossy());
-            let data = wide_path(&command);
-            let bytes = std::slice::from_raw_parts(
-                data.as_ptr() as *const u8,
-                data.len() * std::mem::size_of::<u16>(),
-            );
-            let set_result = RegSetValueExW(
-                key,
-                PCWSTR(value_name.as_ptr()),
-                Some(0),
-                REG_SZ,
-                Some(bytes),
-            );
-            if set_result.0 == 0 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "Set startup registry value failed: {}",
-                    set_result.0
-                ))
-            }
-        } else {
-            let delete_result = RegDeleteValueW(key, PCWSTR(value_name.as_ptr()));
-            if delete_result.0 == 0 || delete_result.0 == 2 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "Delete startup registry value failed: {}",
-                    delete_result.0
-                ))
-            }
-        };
-        let _ = RegCloseKey(key);
-        result
-    }
-}
-
-#[cfg(not(windows))]
-fn set_launcher_item_startup(
-    _item_id: &str,
-    _enabled: bool,
-    _path: &str,
-    _args: &str,
-    _target_type: &TargetType,
-    _shortcut_path: Option<&str>,
-) -> Result<(), String> {
-    Err("Per-item startup registration is only available on Windows".into())
-}
-
-#[cfg(windows)]
-fn set_launcher_item_startup(
-    item_id: &str,
-    enabled: bool,
-    path: &str,
-    args: &str,
-    _target_type: &TargetType,
-    shortcut_path: Option<&str>,
-) -> Result<(), String> {
-    let subkey = wide_path("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let value_name = wide_path(&format!("Quick Launcher Item {item_id}"));
-    let mut key = windows::Win32::System::Registry::HKEY::default();
-    unsafe {
-        let open_result = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_SET_VALUE,
-            &mut key,
-        );
-        if open_result.0 != 0 {
-            return Err(format!("Open startup registry key failed: {}", open_result.0));
-        }
-
-        let result = if enabled {
-            let selected_path = if Path::new(path).exists() {
-                path
-            } else {
-                shortcut_path.unwrap_or(path)
-            };
-            let command = if args.trim().is_empty() {
-                format!("\"{}\"", selected_path)
-            } else {
-                format!("\"{}\" {}", selected_path, args)
-            };
-            let data = wide_path(&command);
-            let bytes = std::slice::from_raw_parts(
-                data.as_ptr() as *const u8,
-                data.len() * std::mem::size_of::<u16>(),
-            );
-            let set_result = RegSetValueExW(
-                key,
-                PCWSTR(value_name.as_ptr()),
-                Some(0),
-                REG_SZ,
-                Some(bytes),
-            );
-            if set_result.0 == 0 {
-                Ok(())
-            } else {
-                Err(format!("Set launcher startup value failed: {}", set_result.0))
-            }
-        } else {
-            let delete_result = RegDeleteValueW(key, PCWSTR(value_name.as_ptr()));
-            if delete_result.0 == 0 || delete_result.0 == 2 {
-                Ok(())
-            } else {
-                Err(format!("Delete launcher startup value failed: {}", delete_result.0))
-            }
-        };
-        let _ = RegCloseKey(key);
-        result
-    }
-}
-
-#[tauri::command]
 fn show_main_window(app: AppHandle) -> Result<(), String> {
     show_main_window_from_external_trigger(&app);
     Ok(())
@@ -2395,27 +1922,6 @@ mod tests {
         }))
         .unwrap();
         assert!(!settings.auto_hide_on_blur);
-    }
-
-    #[test]
-    fn release_update_requires_a_newer_trusted_executable() {
-        let current = current_version();
-        let next_version = semver::Version::new(current.major, current.minor + 1, 0);
-        let tag_name = format!("v{next_version}");
-        let release = GiteeRelease {
-            tag_name: tag_name.clone(),
-            body: String::new(),
-            prerelease: false,
-            assets: vec![GiteeReleaseAsset {
-                name: "quick-launcher.exe".into(),
-                browser_download_url: format!(
-                    "{GITEE_RELEASE_DOWNLOAD_PREFIX}{tag_name}/quick-launcher.exe"
-                ),
-            }],
-        };
-
-        assert!(release_version(&release).unwrap() > current_version());
-        assert!(trusted_release_download_url(portable_update_asset(&release).unwrap()).is_ok());
     }
 
     #[test]
@@ -2540,12 +2046,25 @@ mod tests {
     fn theme_is_saved_and_restored() {
         let mut data = default_data();
         data.settings.theme = Theme::Dark;
+        data.settings.language = Language::Zh;
 
         let value = serde_json::to_value(&data).unwrap();
         assert_eq!(value["settings"]["theme"], "dark");
+        assert_eq!(value["settings"]["language"], "zh");
 
         let restored: LauncherData = serde_json::from_value(value).unwrap();
         assert!(matches!(restored.settings.theme, Theme::Dark));
+        assert!(matches!(restored.settings.language, Language::Zh));
+    }
+
+    #[test]
+    fn missing_language_defaults_to_english_for_legacy_data() {
+        let settings: LauncherSettings = serde_json::from_value(serde_json::json!({
+            "closeToTray": true
+        }))
+        .unwrap();
+
+        assert!(matches!(settings.language, Language::En));
     }
 
     #[test]
@@ -2634,7 +2153,7 @@ mod tests {
         let source = source_directory.join("memo.md");
         fs::write(&source, "# test").unwrap();
 
-        let output = move_file_to_directory(&source, &destination_directory).unwrap();
+        let output = move_file_to_directory(&source, &destination_directory, |_| Ok(())).unwrap();
 
         assert!(!source.exists());
         assert_eq!(fs::read_to_string(&output).unwrap(), "# test");
@@ -2695,7 +2214,9 @@ mod tests {
 
         assert!(matches!(infer_target_type(path), TargetType::Shortcut));
         assert!(matches!(
-            resolve_target(path.into()).unwrap().target_type,
+            tauri::async_runtime::block_on(resolve_target(path.into()))
+                .unwrap()
+                .target_type,
             TargetType::Shortcut
         ));
         assert_eq!(

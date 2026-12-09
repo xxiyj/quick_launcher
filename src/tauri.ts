@@ -1,12 +1,43 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import type { DataEnvelope, LauncherData, ResolvedTarget, TargetType, UpdateInfo, WorkspacePathResult } from "./types";
+import type {
+  DataEnvelope,
+  LauncherData,
+  PowerSavingStatus,
+  ResolvedTarget,
+  TargetType,
+  UpdateInfo,
+  WorkspacePathResult,
+} from "./types";
 
 const isTauri = "__TAURI_INTERNALS__" in window;
 const browserPreviewDataKey = "quick-launcher-preview-data";
 const defaultHotkey = "Alt+R";
 
+export async function getPowerSaving(): Promise<PowerSavingStatus> {
+  return isTauri
+    ? invoke<PowerSavingStatus>("get_power_saving")
+    : {
+        enabled: false,
+        planOnly: false,
+        warning: null,
+        unavailable: "节能模式仅支持 Windows 桌面应用",
+      };
+}
+
+export async function setPowerSaving(
+  enabled: boolean,
+): Promise<PowerSavingStatus> {
+  if (!isTauri) throw new Error("节能模式仅支持 Windows 桌面应用");
+  return invoke<PowerSavingStatus>("set_power_saving", { enabled });
+}
+
 function resolveAssetPath(path: string, dataPath?: string): string {
-  if (!dataPath || dataPath === "browser-preview" || /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(path)) return path;
+  if (
+    !dataPath ||
+    dataPath === "browser-preview" ||
+    /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(path)
+  )
+    return path;
   const directory = dataPath.replace(/[\\/][^\\/]+$/, "");
   if (!directory) return path;
   const separator = dataPath.includes("\\") ? "\\" : "/";
@@ -31,6 +62,9 @@ export async function loadData(): Promise<DataEnvelope> {
         hotkey: defaultHotkey,
         closeToTray: true,
         autoStart: false,
+        startMinimizedToTray: true,
+        idlePowerSavingEnabled: false,
+        idlePowerSavingMinutes: 10,
         autoHideAfterLaunch: true,
         autoHideOnBlur: false,
         autoSortByLaunchCount: true,
@@ -80,7 +114,9 @@ export async function installUpdate(version: string): Promise<void> {
   await invoke("install_update", { version });
 }
 
-export async function chooseTarget(targetType: TargetType): Promise<string | null> {
+export async function chooseTarget(
+  targetType: TargetType,
+): Promise<string | null> {
   if (!isTauri) return null;
   return invoke<string | null>("choose_target", { targetType });
 }
@@ -93,7 +129,9 @@ export async function resolveTarget(path: string): Promise<ResolvedTarget> {
       args: "",
       targetType: /^https?:\/\//.test(normalized)
         ? "url"
-        : normalized.endsWith(".lnk") || normalized.endsWith(".link") || normalized.endsWith(".url")
+        : normalized.endsWith(".lnk") ||
+            normalized.endsWith(".link") ||
+            normalized.endsWith(".url")
           ? "shortcut"
           : "program",
     };
@@ -106,7 +144,10 @@ export async function chooseIcon(): Promise<string | null> {
   return invoke<string | null>("choose_icon");
 }
 
-export async function extractIcon(path: string, itemId: string): Promise<string | null> {
+export async function extractIcon(
+  path: string,
+  itemId: string,
+): Promise<string | null> {
   if (!isTauri) return null;
   return invoke<string | null>("extract_icon", { path, itemId });
 }
@@ -116,12 +157,20 @@ export async function storeIcon(path: string, itemId: string): Promise<string> {
   return invoke<string>("store_icon", { path, itemId });
 }
 
-export async function launchTarget(path: string, args: string, targetType: TargetType, shortcutPath?: string): Promise<void> {
+export async function launchTarget(
+  path: string,
+  args: string,
+  targetType: TargetType,
+  shortcutPath?: string,
+): Promise<void> {
   if (!isTauri) return;
   await invoke("launch_target", { path, args, targetType, shortcutPath });
 }
 
-export async function openProgramInExplorer(path: string, shortcutPath?: string): Promise<void> {
+export async function openProgramInExplorer(
+  path: string,
+  shortcutPath?: string,
+): Promise<void> {
   if (!isTauri) return;
   await invoke("open_program_in_explorer", { path, shortcutPath });
 }
@@ -131,39 +180,14 @@ export async function openProgramInTerminal(path: string): Promise<void> {
   await invoke("open_program_in_terminal", { path });
 }
 
-export async function updateHotkey(hotkey: string): Promise<void> {
-  if (!isTauri) return;
-  await invoke("update_hotkey", { hotkey });
-}
-
-export async function updateStartup(enabled: boolean): Promise<void> {
-  if (!isTauri) return;
-  await invoke("update_startup", { enabled });
-}
-
-export async function updateLauncherItemStartup(
-  itemId: string,
-  enabled: boolean,
-  path: string,
-  args: string,
-  targetType: TargetType,
-  shortcutPath?: string,
-): Promise<void> {
-  if (!isTauri) return;
-  await invoke("update_launcher_item_startup", { itemId, enabled, path, args, targetType, shortcutPath });
-}
-
-export async function saveWindowSize(width: number, height: number): Promise<void> {
-  if (!isTauri) return;
-  await invoke("save_window_size", { width, height });
-}
-
 export async function showMainWindow(): Promise<void> {
   if (!isTauri) return;
   await invoke("show_main_window");
 }
 
-export async function hideMainWindow(reason?: "blur" | "launch"): Promise<void> {
+export async function hideMainWindow(
+  reason?: "blur" | "launch",
+): Promise<void> {
   if (!isTauri) return;
   await invoke("hide_main_window", { reason });
 }
@@ -173,12 +197,21 @@ export async function revealDataDir(): Promise<void> {
   await invoke("reveal_data_dir");
 }
 
-export async function createWorkspaceFolder(parentPath: string | null, name: string): Promise<WorkspacePathResult> {
+export async function createWorkspaceFolder(
+  parentPath: string | null,
+  name: string,
+): Promise<WorkspacePathResult> {
   if (!isTauri) return { path: `browser-preview/${name}` };
-  return invoke<WorkspacePathResult>("create_workspace_folder", { parentPath, name });
+  return invoke<WorkspacePathResult>("create_workspace_folder", {
+    parentPath,
+    name,
+  });
 }
 
-export async function renameWorkspaceFolder(path: string, name: string): Promise<WorkspacePathResult> {
+export async function renameWorkspaceFolder(
+  path: string,
+  name: string,
+): Promise<WorkspacePathResult> {
   if (!isTauri) return { path: path.replace(/[^\\/]+$/, name) };
   return invoke<WorkspacePathResult>("rename_workspace_folder", { path, name });
 }
@@ -195,12 +228,24 @@ export async function saveMemo(
   content: string,
 ): Promise<WorkspacePathResult> {
   if (!isTauri) return { path: path ?? `browser-preview/${name}.md` };
-  return invoke<WorkspacePathResult>("save_memo", { path, parentPath, name, content });
+  return invoke<WorkspacePathResult>("save_memo", {
+    path,
+    parentPath,
+    name,
+    content,
+  });
 }
 
-export async function moveWorkspaceFile(path: string, destinationPath: string): Promise<WorkspacePathResult> {
-  if (!isTauri) return { path: `${destinationPath}/${path.split(/[\\/]/).pop() ?? path}` };
-  return invoke<WorkspacePathResult>("move_workspace_file", { path, destinationPath });
+export async function moveWorkspaceFile(
+  path: string,
+  destinationPath: string,
+): Promise<WorkspacePathResult> {
+  if (!isTauri)
+    return { path: `${destinationPath}/${path.split(/[\\/]/).pop() ?? path}` };
+  return invoke<WorkspacePathResult>("move_workspace_file", {
+    path,
+    destinationPath,
+  });
 }
 
 export async function createWorkspaceShortcut(
@@ -208,20 +253,30 @@ export async function createWorkspaceShortcut(
   args: string,
   destinationPath: string | null,
   name: string,
+  editArgs = false,
 ): Promise<WorkspacePathResult> {
-  if (!isTauri) return { path: `${destinationPath ?? "browser-preview"}/${name}.lnk` };
+  if (!isTauri)
+    return { path: `${destinationPath ?? "browser-preview"}/${name}.lnk` };
   return invoke<WorkspacePathResult>("create_workspace_shortcut", {
     sourcePath,
+    editArgs,
     args,
     destinationPath,
     name,
   });
 }
 
-export async function backupShortcut(sourcePath: string, name: string): Promise<WorkspacePathResult> {
+export async function backupShortcut(
+  sourcePath: string,
+  name: string,
+): Promise<WorkspacePathResult> {
   if (!isTauri) {
-    const extension = sourcePath.trim().toLowerCase().endsWith(".url") ? "url" : "lnk";
-    return { path: `browser-preview/.quick-launcher-shortcuts/${name}.${extension}` };
+    const extension = sourcePath.trim().toLowerCase().endsWith(".url")
+      ? "url"
+      : "lnk";
+    return {
+      path: `browser-preview/.quick-launcher-shortcuts/${name}.${extension}`,
+    };
   }
   return invoke<WorkspacePathResult>("backup_shortcut", { sourcePath, name });
 }
