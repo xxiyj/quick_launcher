@@ -16,6 +16,16 @@ const en: Record<string, string> = {
   "已开启 Windows 节能模式和节能电源计划":
     "Windows Energy Saver and the Power Saver plan are enabled",
   已恢复原电源设置: "Previous power settings restored",
+  已恢复原电源设置和屏幕刷新率:
+    "Previous power settings and display refresh rates restored",
+  "部分屏幕刷新率尚未恢复，请查看叶子提示":
+    "Some display refresh rates are still pending restoration. Check the leaf tooltip.",
+  点击重试恢复原电源设置和屏幕刷新率:
+    "Click to retry restoring power settings and display refresh rates",
+  "开启节能时尝试将支持的屏幕降至 60 Hz；关闭时恢复原刷新率":
+    "Energy saving switches supported displays to 60 Hz; turning it off restores their previous refresh rates.",
+  部分屏幕未调整或恢复失败:
+    "Some displays were skipped or could not be restored",
   "系统节能不可用，已切换为节能电源计划":
     "Windows Energy Saver is unavailable. Using the Power Saver plan.",
   "节能不可用，已停止自动尝试；重启应用后重新检测":
@@ -200,6 +210,8 @@ function translateString(value: string, language: Language) {
   const dynamic: Array<[RegExp, string | ((...parts: string[]) => string)]> =
     language === "en"
       ? [
+          [/^已将 (\d+) 块屏幕降至 60 Hz$/u, "$1 display(s) switched to 60 Hz"],
+          [/^(\d+) 块屏幕待恢复$/u, "$1 display(s) pending restoration"],
           [
             /^发现新版本 (.+)，前往下载$/u,
             "Version $1 available. Open downloads",
@@ -240,6 +252,11 @@ function translateString(value: string, language: Language) {
           [/^设置保存失败：(.*)$/u, "Could not save settings: $1"],
         ]
       : [
+          [
+            /^(\d+) display\(s\) switched to 60 Hz$/u,
+            "已将 $1 块屏幕降至 60 Hz",
+          ],
+          [/^(\d+) display\(s\) pending restoration$/u, "$1 块屏幕待恢复"],
           [/^Could not switch energy saver: (.*)$/u, "节能切换失败：$1"],
           [
             /^Could not read energy saver status: (.*)$/u,

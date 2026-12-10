@@ -11,4 +11,5 @@ launcher-data.json.*
 launcher-scheduler.json*
 launcher-workspace-journal.json*
 launcher-power-recovery.json*
+launcher-display-recovery.json*
 launcher-portable

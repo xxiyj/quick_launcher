@@ -1193,10 +1193,10 @@ button {
 
 .idle-power-row {
   display: grid !important;
-  grid-template-columns: 18px max-content 88px max-content;
+  grid-template-columns: max-content minmax(0, max-content) 88px max-content;
   align-items: center;
   justify-content: start;
-  gap: 8px !important;
+  gap: 10px !important;
 }
 
 .idle-power-row > input[type="checkbox"] {
@@ -1217,7 +1217,7 @@ button {
 
 @media (max-width: 480px) {
   .idle-power-row {
-    grid-template-columns: 18px minmax(0, 1fr) max-content;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
   }
 
   .idle-power-row > span:first-of-type {

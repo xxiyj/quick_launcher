@@ -329,6 +329,9 @@ pub struct PowerSavingStatus {
     plan_only: bool,
     warning: Option<String>,
     unavailable: Option<String>,
+    refresh_changed_count: usize,
+    refresh_pending_count: usize,
+    refresh_warning: Option<String>,
 }
 
 impl<A: PowerApi> Controller<A> {
@@ -406,7 +409,10 @@ impl<A: PowerApi> Controller<A> {
     }
 }
 
-pub struct PowerSavingController(Controller<WindowsPower>);
+pub struct PowerSavingController(
+    Controller<WindowsPower>,
+    crate::display_power::RefreshController,
+);
 impl<A: PowerApi> Controller<A> {
     fn is_enabled(&self) -> Result<bool, String> {
         let requires_saver = self.original.is_some_and(|(_, saver)| saver.is_some());
@@ -430,6 +436,9 @@ impl<A: PowerApi> Controller<A> {
             } else {
                 None
             },
+            refresh_changed_count: 0,
+            refresh_pending_count: 0,
+            refresh_warning: None,
         })
     }
 
@@ -487,25 +496,49 @@ impl PowerSavingController {
         idle: Option<std::time::Duration>,
         minutes: u32,
     ) -> Result<(), String> {
-        self.0.update_idle(idle, minutes)
+        let was_enabled = self.0.enabled;
+        let should_restore = self.0.automatic_owner
+            && idle.is_none_or(|idle| {
+                idle < std::time::Duration::from_secs(u64::from(minutes.clamp(1, 1440)) * 60)
+            });
+        let power_result = self.0.update_idle(idle, minutes);
+        let display_result = if should_restore || !self.0.enabled {
+            self.1.restore()
+        } else {
+            if !was_enabled && self.0.enabled {
+                self.1.enable();
+            }
+            Ok(())
+        };
+        combine_restore_results(power_result, display_result)
     }
 
     pub fn status(&mut self) -> Result<PowerSavingStatus, String> {
-        self.0.status()
+        let mut status = self.0.status()?;
+        status.refresh_changed_count = self.1.changed_count();
+        status.refresh_pending_count = self.1.pending_count();
+        status.refresh_warning = self.1.warning();
+        if status.refresh_pending_count > 0 {
+            status.unavailable = None;
+        }
+        Ok(status)
     }
 }
 
 impl Default for PowerSavingController {
     fn default() -> Self {
-        Self(Controller {
-            api: WindowsPower::default(),
-            original: None,
-            enabled: false,
-            automatic_owner: false,
-            snoozed_until_input: false,
-            availability_checked: false,
-            failure: None,
-        })
+        Self(
+            Controller {
+                api: WindowsPower::default(),
+                original: None,
+                enabled: false,
+                automatic_owner: false,
+                snoozed_until_input: false,
+                availability_checked: false,
+                failure: None,
+            },
+            crate::display_power::RefreshController::default(),
+        )
     }
 }
 
@@ -513,6 +546,9 @@ impl PowerSavingController {
     pub fn with_journal(path: std::path::PathBuf) -> Self {
         let mut controller = Self::default();
         controller.0.api.journal = Some(path.clone());
+        controller.1 = crate::display_power::RefreshController::with_journal(
+            path.with_file_name("launcher-display-recovery.json"),
+        );
         #[cfg(windows)]
         {
             let result = (|| {
@@ -545,7 +581,32 @@ impl PowerSavingController {
         controller
     }
     pub fn set_enabled(&mut self, enabled: bool) -> Result<bool, String> {
-        self.0.set_manual(enabled)
+        let was_enabled = self.0.enabled;
+        let power_result = self.0.set_manual(enabled);
+        if enabled {
+            if power_result.is_ok() && !was_enabled {
+                self.1.enable();
+            }
+            power_result
+        } else {
+            let display_result = self.1.restore();
+            combine_restore_results(power_result.map(|_| ()), display_result).map(|_| false)
+        }
+    }
+}
+
+fn combine_restore_results(
+    power: Result<(), String>,
+    display: Result<(), String>,
+) -> Result<(), String> {
+    let errors: Vec<_> = [power, display]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
     }
 }
 

@@ -2827,7 +2827,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quick-launcher"
-version = "1.26.6"
+version = "1.26.7"
 dependencies = [
  "image",
  "jiff 1.1.0",
