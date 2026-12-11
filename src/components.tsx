@@ -62,7 +62,6 @@ import type {
   LaunchMode,
   LaunchScheduleMode,
   LauncherItem,
-  PowerSavingStatus,
   TargetType,
   Theme,
   UpdateInfo,
@@ -691,7 +690,6 @@ export function CreateMenu({
 export interface WindowTitlebarProps {
   powerSaving: boolean;
   powerPlanOnly: boolean;
-  powerRefreshStatus: PowerSavingStatus | null;
   powerSavingBusy: boolean;
   powerUnavailable: string | null;
   onTogglePowerSaving: () => void;
@@ -704,7 +702,6 @@ export function WindowTitlebar({
   theme,
   powerSaving,
   powerPlanOnly,
-  powerRefreshStatus,
   powerSavingBusy,
   powerUnavailable,
   onTogglePowerSaving,
@@ -714,29 +711,14 @@ export function WindowTitlebar({
   const t = useTranslation();
   const powerSavingLabel = powerSavingBusy
     ? "正在切换节能模式..."
-    : (powerRefreshStatus?.refreshPendingCount ?? 0) > 0
-      ? "点击重试恢复原电源设置和屏幕刷新率"
-      : powerSaving
-        ? powerPlanOnly
-          ? "仅节能电源计划已开启；点击恢复原电源设置"
-          : "关闭节能并恢复原电源设置"
-        : powerPlanOnly
-          ? "系统节能不可用；点击开启节能电源计划"
-          : "开启 Windows 节能模式和节能电源计划";
-  const powerTitle = [
-    powerUnavailable ?? t(powerSavingLabel),
-    t("开启节能时尝试将支持的屏幕降至 60 Hz；关闭时恢复原刷新率"),
-    powerRefreshStatus && powerRefreshStatus.refreshChangedCount > 0
-      ? t(`已将 ${powerRefreshStatus.refreshChangedCount} 块屏幕降至 60 Hz`)
-      : "",
-    powerRefreshStatus && powerRefreshStatus.refreshPendingCount > 0
-      ? t(`${powerRefreshStatus.refreshPendingCount} 块屏幕待恢复`)
-      : "",
-    powerRefreshStatus?.refreshWarning ? t("部分屏幕未调整或恢复失败") : "",
-    powerRefreshStatus?.refreshWarning ?? "",
-  ]
-    .filter(Boolean)
-    .join("\n");
+    : powerSaving
+      ? powerPlanOnly
+        ? "仅节能电源计划已开启；点击恢复原电源设置"
+        : "关闭节能并恢复原电源设置"
+      : powerPlanOnly
+        ? "系统节能不可用；点击开启节能电源计划"
+        : "开启 Windows 节能模式和节能电源计划";
+  const powerTitle = powerUnavailable ?? t(powerSavingLabel);
   async function startDrag(event: ReactMouseEvent) {
     if (!("__TAURI_INTERNALS__" in window)) return;
     onTitlebarInteraction();

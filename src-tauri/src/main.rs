@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod display_power;
 mod idle_power;
 mod jobs;
 mod power;
@@ -17,7 +16,7 @@ use workspace::*;
 mod model;
 use model::*;
 mod startup;
-use startup::{set_launcher_item_startup, set_startup_enabled};
+use startup::{set_launcher_item_startup, set_startup_enabled, StartupRequest, StartupRequests};
 #[cfg(windows)]
 use std::{
     ffi::{OsStr, OsString},
@@ -86,9 +85,20 @@ const GITEE_LATEST_RELEASE_URL: &str =
 
 fn main() {
     tauri::Builder::default()
+        .manage(Mutex::new(StartupRequests::default()))
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if !launch_requested_item(app, &args) {
-                show_main_window_from_external_trigger(app);
+            // Never touch AppState or the workspace lock from an early callback.
+            // In particular, each enabled Run item can arrive during setup.
+            let queue = app.state::<Mutex<StartupRequests>>();
+            let request = match queue.lock() {
+                Ok(mut queue) => queue.submit(&args),
+                Err(error) => {
+                    eprintln!("Unable to queue startup request: {error}");
+                    return;
+                }
+            };
+            if let Some(request) = request {
+                dispatch_startup_request(app, request);
             }
         }))
         .plugin(
@@ -215,6 +225,14 @@ fn main() {
                 } else {
                     let _ = window.show();
                 }
+            }
+            let pending = app
+                .state::<Mutex<StartupRequests>>()
+                .lock()
+                .map_err(|_| "启动请求状态不可用")?
+                .finish_setup();
+            for request in pending {
+                dispatch_startup_request(app.handle(), request);
             }
             Ok(())
         })
@@ -360,24 +378,37 @@ fn launch_requested_item(app: &AppHandle, args: &[String]) -> bool {
         return false;
     };
     if let Some(id) = args.get(index + 1).cloned() {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let handle = app.clone();
-            if let Err(error) = jobs::run(move || launch_item_by_id(&handle, &id)).await {
-                let _ = app.emit("scheduler-error", error);
-                show_main_window_unchecked(&app);
-            }
-        });
+        dispatch_startup_request(app, StartupRequest::RunItem(id));
     }
     true
 }
 
-fn launch_item_by_id(app: &AppHandle, id: &str) -> Result<(), String> {
+fn dispatch_startup_request(app: &AppHandle, request: StartupRequest) {
+    match request {
+        StartupRequest::ShowWindow => show_main_window_from_external_trigger(app),
+        StartupRequest::RunItem(id) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let handle = app.clone();
+                if let Err(error) = jobs::run(move || launch_item_by_id(&handle, &id)).await {
+                    let _ = app.emit("scheduler-error", error);
+                    show_main_window_unchecked(&app);
+                }
+            });
+        }
+    }
+}
+
+fn launch_item_by_id<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), String> {
+    // Check before taking the operation lock: state() would panic during setup
+    // and poison this process-wide lock, preventing all subsequent data loads.
+    let state_handle = app
+        .try_state::<Mutex<AppState>>()
+        .ok_or("应用尚未完成初始化")?;
     let _operation = workspace_journal::OPERATION_LOCK
         .lock()
         .map_err(|_| "工作区状态不可用")?;
-    let item = app
-        .state::<Mutex<AppState>>()
+    let item = state_handle
         .lock()
         .map_err(|_| "数据状态不可用")?
         .data
@@ -389,8 +420,7 @@ fn launch_item_by_id(app: &AppHandle, id: &str) -> Result<(), String> {
         })
         .cloned()
         .ok_or("启动项不存在")?;
-    if app
-        .state::<Mutex<AppState>>()
+    if state_handle
         .lock()
         .map_err(|_| "退出状态不可用")?
         .exit_authorized
@@ -404,7 +434,6 @@ fn launch_item_by_id(app: &AppHandle, id: &str) -> Result<(), String> {
         item.shortcut_path,
     )?;
     let updated = {
-        let state_handle = app.state::<Mutex<AppState>>();
         let mut state = state_handle.lock().map_err(|_| "数据状态不可用")?;
         let mut data = state.data.clone().ok_or("数据不可用")?;
         let Some(item) = data.items.iter_mut().find(|item| item.id == id) else {

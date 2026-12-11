@@ -1,5 +1,43 @@
 //! Register the launcher by stable item ID, using UTF-16 and per-user settings.
 use crate::TargetType;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StartupRequest {
+    RunItem(String),
+    ShowWindow,
+}
+
+/// The single-instance listener is installed before the application's setup.
+/// Windows can forward another Run entry while WebView/COM setup pumps messages.
+#[derive(Default)]
+pub(super) struct StartupRequests {
+    ready: bool,
+    pending: Vec<StartupRequest>,
+}
+
+impl StartupRequests {
+    pub(super) fn submit(&mut self, args: &[String]) -> Option<StartupRequest> {
+        let request = if let Some(index) = args.iter().position(|arg| arg == "--run-item") {
+            StartupRequest::RunItem(args.get(index + 1)?.clone())
+        } else if args.iter().any(|arg| arg == "--start-minimized") {
+            return None;
+        } else {
+            StartupRequest::ShowWindow
+        };
+        if self.ready {
+            Some(request)
+        } else {
+            self.pending.push(request);
+            None
+        }
+    }
+
+    pub(super) fn finish_setup(&mut self) -> Vec<StartupRequest> {
+        self.ready = true;
+        std::mem::take(&mut self.pending)
+    }
+}
+
 #[cfg(windows)]
 fn write_value(name: &str, command: Option<String>) -> Result<(), String> {
     use windows::{
@@ -113,4 +151,55 @@ pub(super) fn set_launcher_item_startup(
     _shortcut_path: Option<&str>,
 ) -> Result<(), String> {
     Err("自启动仅支持 Windows".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).into()).collect()
+    }
+
+    #[test]
+    fn concurrent_logon_requests_wait_for_setup_and_keep_their_order() {
+        let mut queue = StartupRequests::default();
+        for values in [
+            vec!["launcher.exe", "--run-item", "first"],
+            vec!["launcher.exe", "--start-minimized"],
+            vec!["launcher.exe", "--run-item", "second"],
+            vec!["launcher.exe"],
+        ] {
+            assert_eq!(queue.submit(&args(&values)), None);
+        }
+        assert_eq!(
+            queue.finish_setup(),
+            vec![
+                StartupRequest::RunItem("first".into()),
+                StartupRequest::RunItem("second".into()),
+                StartupRequest::ShowWindow,
+            ]
+        );
+        assert!(queue.finish_setup().is_empty());
+        assert_eq!(
+            queue.submit(&args(&["launcher.exe", "--run-item", "later"])),
+            Some(StartupRequest::RunItem("later".into()))
+        );
+        assert_eq!(
+            queue.submit(&args(&["launcher.exe"])),
+            Some(StartupRequest::ShowWindow)
+        );
+        assert_eq!(
+            queue.submit(&args(&["launcher.exe", "--start-minimized"])),
+            None
+        );
+    }
+
+    #[test]
+    fn incomplete_item_request_never_opens_window_or_launches_an_item() {
+        let mut queue = StartupRequests::default();
+        assert_eq!(queue.submit(&args(&["launcher.exe", "--run-item"])), None);
+        assert!(queue.finish_setup().is_empty());
+        assert_eq!(queue.submit(&args(&["launcher.exe", "--run-item"])), None);
+    }
 }

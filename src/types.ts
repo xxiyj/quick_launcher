@@ -10,9 +10,6 @@ export interface PowerSavingStatus {
   planOnly: boolean;
   warning: string | null;
   unavailable: string | null;
-  refreshChangedCount: number;
-  refreshPendingCount: number;
-  refreshWarning: string | null;
 }
 
 export interface WindowSize {

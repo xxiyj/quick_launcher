@@ -1,6 +1,6 @@
 [package]
 name = "quick-launcher"
-version = "1.26.7"
+version = "1.26.8"
 description = "A tidy Windows desktop launcher."
 authors = ["Codex"]
 edition = "2021"

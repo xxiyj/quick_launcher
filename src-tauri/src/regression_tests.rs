@@ -22,6 +22,14 @@ fn item(path: &Path) -> LauncherItem {
 }
 
 #[test]
+fn early_item_launch_does_not_panic_or_poison_workspace_loading() {
+    let app = tauri::test::mock_app();
+    let result = launch_item_by_id(app.handle(), "startup-item");
+    assert_eq!(result.unwrap_err(), "应用尚未完成初始化");
+    assert!(workspace_journal::OPERATION_LOCK.lock().is_ok());
+}
+
+#[test]
 fn legacy_icon_files_are_allowed_without_exposing_their_directory() {
     let root = temp("icon-scope");
     let old = root.join("旧 icons [cache]");

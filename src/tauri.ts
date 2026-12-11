@@ -21,9 +21,6 @@ export async function getPowerSaving(): Promise<PowerSavingStatus> {
         planOnly: false,
         warning: null,
         unavailable: "节能模式仅支持 Windows 桌面应用",
-        refreshChangedCount: 0,
-        refreshPendingCount: 0,
-        refreshWarning: null,
       };
 }
 

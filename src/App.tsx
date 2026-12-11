@@ -138,8 +138,6 @@ export default function App() {
   const [dragActive, setDragActive] = useState(false);
   const [powerSaving, setPowerSavingState] = useState(false);
   const [powerPlanOnly, setPowerPlanOnly] = useState(false);
-  const [powerRefreshStatus, setPowerRefreshStatus] =
-    useState<PowerSavingStatus | null>(null);
   const [powerUnavailable, setPowerUnavailable] = useState<string | null>(null);
   const [powerSavingBusy, setPowerSavingBusy] = useState(false);
   const powerSavingInFlight = useRef(false);
@@ -206,7 +204,6 @@ export default function App() {
             lastEnabled = value.enabled;
             setPowerSavingState(value.enabled);
             setPowerPlanOnly(value.planOnly);
-            setPowerRefreshStatus(value);
             setPowerUnavailable(value.unavailable);
           }
         })
@@ -222,16 +219,12 @@ export default function App() {
           lastEnabled = value.enabled;
           setPowerSavingState(value.enabled);
           setPowerPlanOnly(value.planOnly);
-          setPowerRefreshStatus(value);
           setPowerUnavailable(value.unavailable);
           if (value.enabled && value.planOnly)
             setStatus("系统节能不可用，已切换为节能电源计划");
-          else if (value.refreshPendingCount > 0)
-            setStatus("部分屏幕刷新率尚未恢复，请查看叶子提示");
           else if (value.unavailable)
             setStatus("节能不可用，已停止自动尝试；重启应用后重新检测");
-          else if (wasEnabled && !value.enabled)
-            setStatus("已恢复原电源设置和屏幕刷新率");
+          else if (wasEnabled && !value.enabled) setStatus("已恢复原电源设置");
         }
       })
         .then((stop) => {
@@ -257,21 +250,16 @@ export default function App() {
     setPowerSavingBusy(true);
     setStatus(powerSaving ? "正在恢复原电源设置..." : "正在开启节能模式...");
     try {
-      const value = await setPowerSaving(
-        !(powerSaving || (powerRefreshStatus?.refreshPendingCount ?? 0) > 0),
-      );
+      const value = await setPowerSaving(!powerSaving);
       setPowerSavingState(value.enabled);
       setPowerPlanOnly(value.planOnly);
-      setPowerRefreshStatus(value);
       setPowerUnavailable(value.unavailable);
       setStatus(
         value.enabled
           ? value.planOnly
             ? "系统节能不可用，已切换为节能电源计划"
             : "已开启 Windows 节能模式和节能电源计划"
-          : value.refreshPendingCount > 0
-            ? "部分屏幕刷新率尚未恢复，请查看叶子提示"
-            : "已恢复原电源设置和屏幕刷新率",
+          : "已恢复原电源设置",
       );
     } catch (error) {
       setStatus(`节能切换失败：${String(error)}`);
@@ -1727,7 +1715,6 @@ export default function App() {
         <WindowTitlebar
           powerSaving={powerSaving}
           powerPlanOnly={powerPlanOnly}
-          powerRefreshStatus={powerRefreshStatus}
           powerUnavailable={powerUnavailable}
           powerSavingBusy={powerSavingBusy}
           onTogglePowerSaving={() => void togglePowerSaving()}
